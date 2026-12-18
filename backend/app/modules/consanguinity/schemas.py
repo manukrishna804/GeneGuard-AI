@@ -167,6 +167,15 @@ class ParentGeneticProfile(BaseModel):
         default_factory=list
     )
 
+    tested_negative_genes: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Gene symbols for which this parent has an explicit negative "
+            "test result for pathogenic variants. Absence of a variant in "
+            "a VCF is NOT treated as a negative result."
+        ),
+    )
+
 
 # ============================================================
 # FAMILY HISTORY
