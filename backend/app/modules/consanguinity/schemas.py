@@ -46,6 +46,23 @@ class HealthStatus(str, Enum):
     UNKNOWN = "unknown"
 
 
+class VcfSkipReason(str, Enum):
+    MALFORMED_LINE = "malformed_line"
+    INVALID_POSITION = "invalid_position"
+    INVALID_CHROMOSOME = "invalid_chromosome"
+    INVALID_ALLELE = "invalid_allele"
+    SYMBOLIC_ALLELE = "symbolic_allele"
+    REF_EQUALS_ALT = "ref_equals_alt"
+    NO_GENOTYPE_FIELD = "no_genotype_field"
+    NO_CALL = "no_call"
+    PARTIAL_NO_CALL = "partial_no_call"
+    UNSUPPORTED_PLOIDY = "unsupported_ploidy"
+    FILTER_FAILED = "filter_failed"
+    LOW_DEPTH = "low_depth"
+    LOW_GENOTYPE_QUALITY = "low_genotype_quality"
+    DUPLICATE_RECORD = "duplicate_record"
+
+
 # ============================================================
 # VARIANT DATA
 # ============================================================
@@ -91,6 +108,46 @@ class GeneticVariant(BaseModel):
         default_factory=list,
         description="Sources such as ClinVar, OMIM, Orphanet"
     )
+
+    source_id: Optional[str] = None
+    genotype: Optional[str] = None
+    phased: Optional[bool] = None
+    quality: Optional[float] = None
+    filter_status: Optional[str] = None
+    read_depth: Optional[int] = None
+    genotype_quality: Optional[int] = None
+    multiallelic_site: bool = False
+    candidate_genes: List[str] = Field(default_factory=list)
+    original_representation: Optional[str] = None
+
+
+# ============================================================
+# VCF PARSE RESULT
+# ============================================================
+
+class SkippedVcfRecord(BaseModel):
+    line_number: int
+    reason: VcfSkipReason
+    detail: str
+
+
+class VcfParseResult(BaseModel):
+    variants: List[GeneticVariant] = Field(default_factory=list)
+    genome_build: str = "unknown"
+    genome_build_evidence: Optional[str] = None
+    sample_name: Optional[str] = None
+    samples_in_file: List[str] = Field(default_factory=list)
+    records_read: int = 0
+    reference_genotype_records: int = 0
+    skipped: List[SkippedVcfRecord] = Field(default_factory=list)
+    warnings: List[str] = Field(default_factory=list)
+
+    def skipped_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for skipped_record in self.skipped:
+            key = skipped_record.reason.value
+            counts[key] = counts.get(key, 0) + 1
+        return counts
 
 
 # ============================================================

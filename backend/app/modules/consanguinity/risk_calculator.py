@@ -115,6 +115,7 @@ def calculate_shared_variant_risks(
                 father_variant = parent2_variant
                 mother_sex = Sex.FEMALE
                 father_sex = Sex.MALE
+                parent1_is_mother = True
             elif (
                 engine_sex_p1 == Sex.MALE
                 and engine_sex_p2 == Sex.FEMALE
@@ -123,6 +124,7 @@ def calculate_shared_variant_risks(
                 father_variant = parent1_variant
                 mother_sex = Sex.FEMALE
                 father_sex = Sex.MALE
+                parent1_is_mother = False
             else:
                 logger.info(
                     "Skipping risk calculation for gene=%s condition=%s: "
@@ -147,7 +149,7 @@ def calculate_shared_variant_risks(
                 father_sex,
             )
 
-            if mother_variant is parent1_variant:
+            if parent1_is_mother:
                 parent1_genotype = mother_genotype
                 parent2_genotype = father_genotype
             else:

@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import List
 
 from .schemas import GeneticVariant
+from .variant_comparator import variant_key
 
 
 def find_same_gene_different_variants(
@@ -45,19 +46,8 @@ def find_same_gene_different_variants(
             if parent1_variant.gene != parent2_variant.gene:
                 continue
 
-            # Same exact variant is handled separately
-            same_variant = (
-                parent1_variant.chromosome
-                == parent2_variant.chromosome
-                and parent1_variant.position
-                == parent2_variant.position
-                and parent1_variant.reference
-                == parent2_variant.reference
-                and parent1_variant.alternate
-                == parent2_variant.alternate
-            )
-
-            if same_variant:
+            # Same exact variant (normalized) is handled separately
+            if variant_key(parent1_variant) == variant_key(parent2_variant):
                 continue
 
             candidates.append(
