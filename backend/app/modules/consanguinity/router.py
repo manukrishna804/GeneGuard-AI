@@ -18,6 +18,10 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from .reference_index import read_index_info
+from .carrier_frequencies import (
+    CarrierFrequencyError,
+    load_carrier_frequencies,
+)
 from .request_parsing import (
     MAX_VCF_CHUNK_SIZE,
     RequestFieldError,
@@ -28,6 +32,7 @@ from .request_parsing import (
 from .roh import RohOptions
 from .schemas import (
     AnnotationStatusResponse,
+    CarrierFrequencyStatus,
     ConsanguinityInfo,
     OffspringRiskAssessmentResponse,
 )
@@ -130,6 +135,47 @@ async def _stream_upload_to_tempfile(
     return temp_path
 
 
+def _build_carrier_frequency_status() -> CarrierFrequencyStatus:
+    """
+    Summarize optional carrier-frequency configuration without paths.
+    """
+
+    path_value = os.environ.get(
+        "GENEGUARD_CARRIER_FREQUENCIES",
+        "",
+    ).strip()
+    if not path_value:
+        return CarrierFrequencyStatus()
+
+    file_name = _basename_only(path_value)
+    try:
+        table = load_carrier_frequencies()
+    except CarrierFrequencyError as exc:
+        message = str(exc).replace("\r", " ").replace("\n", " ").strip()
+        return CarrierFrequencyStatus(
+            configured=True,
+            file_name=file_name,
+            error=message or "Carrier frequency file could not be loaded.",
+        )
+    except Exception:  # noqa: BLE001 - status endpoint must not fail
+        logger.warning(
+            "Carrier frequency metadata could not be read."
+        )
+        return CarrierFrequencyStatus(
+            configured=True,
+            file_name=file_name,
+            error="Carrier frequency file could not be loaded.",
+        )
+
+    return CarrierFrequencyStatus(
+        configured=True,
+        file_name=table.file_name or file_name,
+        versions=table.versions,
+        row_count=table.row_count,
+        population_count=table.population_count(),
+    )
+
+
 def _build_annotation_status() -> AnnotationStatusResponse:
     reference_index_path = os.environ.get(
         "GENEGUARD_REFERENCE_INDEX",
@@ -144,6 +190,7 @@ def _build_annotation_status() -> AnnotationStatusResponse:
         or "GRCh38"
     )
     max_vcf_mb = read_max_vcf_mb(logger=logger)
+    carrier_frequencies = _build_carrier_frequency_status()
 
     if reference_index_path:
         index_file_name = _basename_only(reference_index_path)
@@ -194,6 +241,7 @@ def _build_annotation_status() -> AnnotationStatusResponse:
             default_assembly=default_assembly,
             live_clinvar_enabled=live_clinvar_enabled,
             max_vcf_mb=max_vcf_mb,
+            carrier_frequencies=carrier_frequencies,
         )
 
     if live_clinvar_enabled:
@@ -203,6 +251,7 @@ def _build_annotation_status() -> AnnotationStatusResponse:
             default_assembly=default_assembly,
             live_clinvar_enabled=True,
             max_vcf_mb=max_vcf_mb,
+            carrier_frequencies=carrier_frequencies,
         )
 
     return AnnotationStatusResponse(
@@ -211,6 +260,7 @@ def _build_annotation_status() -> AnnotationStatusResponse:
         default_assembly=default_assembly,
         live_clinvar_enabled=False,
         max_vcf_mb=max_vcf_mb,
+        carrier_frequencies=carrier_frequencies,
     )
 
 
@@ -236,6 +286,7 @@ async def assess_vcf(
     compute_roh: str | None = Form(None),
     roh_min_length_mb: str | None = Form(None),
     roh_min_sites: str | None = Form(None),
+    population: str | None = Form(None),
 ) -> OffspringRiskAssessmentResponse | JSONResponse:
     """
     Assess offspring genetic risk using two uploaded parental VCF files.
@@ -274,6 +325,7 @@ async def assess_vcf(
                 compute_roh=compute_roh,
                 roh_min_length_mb=roh_min_length_mb,
                 roh_min_sites=roh_min_sites,
+                population=population,
             )
             max_vcf_mb = read_max_vcf_mb(logger=logger)
             max_vcf_bytes = int(max_vcf_mb * 1024 * 1024)
@@ -349,6 +401,7 @@ async def assess_vcf(
                 parent2_parse_options=parent2_options,
                 compute_roh=form.compute_roh,
                 roh_options=roh_options,
+                population=form.population,
             )
         except VcfParseError as exc:
             logger.info("Assessment rejected: VCF parse error")

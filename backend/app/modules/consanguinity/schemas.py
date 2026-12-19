@@ -676,6 +676,75 @@ class RohSummaryModel(BaseModel):
     warnings: List[str] = Field(default_factory=list)
 
 
+class BayesianEstimateModel(BaseModel):
+    """
+    One model-based Bayesian carrier-prior estimate attached to a finding.
+
+    Estimates are strictly separate from deterministic eligibility,
+    calculations, risks, and recommendations. They rely on user-supplied
+    population carrier frequencies and explicit assumptions.
+    """
+
+    scenario: Literal[
+        "population_prior",
+        "residual_after_negative_test",
+        "relationship_prior",
+    ]
+
+    label: Optional[str] = None
+
+    prior_carrier_probability: float
+
+    posterior_or_used_carrier_probability: float
+
+    affected_probability: float
+
+    carrier_probability: float
+
+    unaffected_probability: float
+
+    inputs: dict[str, object] = Field(default_factory=dict)
+
+    source: dict[str, object] = Field(default_factory=dict)
+
+    assumptions: List[str] = Field(default_factory=list)
+
+    trace: List[str] = Field(default_factory=list)
+
+
+class BayesianEstimateSummary(BaseModel):
+    """
+    Flattened Bayesian estimate summary for response-level display.
+
+    These entries are annotations only and never enter ``risks``,
+    ``shared_risk_count``, interventions, or legacy risk fields.
+    """
+
+    finding_id: str
+
+    gene: Optional[str] = None
+
+    condition: Optional[str] = None
+
+    scenario: Literal[
+        "population_prior",
+        "residual_after_negative_test",
+        "relationship_prior",
+    ]
+
+    affected_probability: float
+
+    carrier_probability: float
+
+    unaffected_probability: float
+
+    prior_text: str
+
+    source_text: str
+
+    headline_caveat: str
+
+
 class RiskFinding(BaseModel):
     """
     A structured, evidence-aware finding produced by the
@@ -736,6 +805,10 @@ class RiskFinding(BaseModel):
         default_factory=list
     )
 
+    bayesian_estimates: List[BayesianEstimateModel] = Field(
+        default_factory=list
+    )
+
 
 class VcfParseSummary(BaseModel):
     """
@@ -785,6 +858,24 @@ class AnnotationSummary(BaseModel):
     assembly: Optional[str] = None
 
 
+class CarrierFrequencyStatus(BaseModel):
+    """
+    Read-only carrier-frequency configuration summary without local paths.
+    """
+
+    configured: bool = False
+
+    file_name: Optional[str] = None
+
+    versions: List[str] = Field(default_factory=list)
+
+    row_count: int = 0
+
+    population_count: int = 0
+
+    error: Optional[str] = None
+
+
 class AnnotationStatusResponse(BaseModel):
     """
     Read-only summary of the configured annotation source and limits.
@@ -809,6 +900,10 @@ class AnnotationStatusResponse(BaseModel):
     live_clinvar_enabled: bool = False
 
     max_vcf_mb: float = 50.0
+
+    carrier_frequencies: CarrierFrequencyStatus = Field(
+        default_factory=CarrierFrequencyStatus
+    )
 
 
 # ============================================================
@@ -893,6 +988,14 @@ class OffspringRiskAssessmentResponse(BaseModel):
     )
 
     roh_computed: bool = False
+
+    estimated_risks: List[BayesianEstimateSummary] = Field(
+        default_factory=list
+    )
+
+    bayesian_estimates_computed: bool = False
+
+    carrier_frequency_source: Optional[str] = None
 
     family_history_context: List[str] = Field(
         default_factory=list,

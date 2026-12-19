@@ -2045,3 +2045,177 @@ def test_router_roh_failure_is_non_fatal_with_warning(
     assert payload["risks"][0]["affected_probability"] == pytest.approx(
         1.0
     )
+
+
+# ---------------------------------------------------------------------------
+# 10. Step 10: Bayesian carrier priors and frequency status via API
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "A" * 51,
+        "European;drop",
+        "A/B",
+        "A.B",
+        "Europe\u00e9en",
+    ],
+)
+def test_router_population_invalid_returns_422(
+    api_client: TestClient,
+    value: str,
+) -> None:
+    response = _post(
+        api_client,
+        _vcf_text([]),
+        _vcf_text([]),
+        data={"population": value},
+    )
+    assert response.status_code == 422
+    body = response.json()
+    assert set(body) == {"detail"}
+    assert "population" in body["detail"]
+    assert "Traceback" not in response.text
+
+
+def test_router_bayesian_estimates_are_additive_and_do_not_change_risks(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_provider_cls,
+    tmp_path: Path,
+) -> None:
+    _configure_live_provider(
+        monkeypatch,
+        fake_provider_cls,
+        {CFTR: _annotation()},
+    )
+    monkeypatch.delenv("GENEGUARD_CARRIER_FREQUENCIES", raising=False)
+    p1 = _vcf_text([_variant_line()])
+    p2 = _vcf_text([])
+
+    legacy = _post(api_client, p1, p2)
+    assert legacy.status_code == 200
+    legacy_payload = legacy.json()
+    assert legacy_payload["risks"] == []
+    assert legacy_payload["estimated_risks"] == []
+    assert legacy_payload["bayesian_estimates_computed"] is False
+    assert legacy_payload["carrier_frequency_source"] is None
+
+    freq_dir = tmp_path / "private_freq_dir"
+    freq_dir.mkdir()
+    freq_path = freq_dir / "api_freqs.csv"
+    freq_path.write_text(
+        "gene,population,carrier_frequency,source,version,"
+        "detection_rate\n"
+        "CFTR,European,0.04,gnomAD,2026.1,0.9\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(
+        "GENEGUARD_CARRIER_FREQUENCIES",
+        str(freq_path),
+    )
+    response = _post(
+        api_client,
+        p1,
+        p2,
+        data={"population": "European"},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["risks"] == []
+    assert payload["shared_risk_count"] == 0
+    assert payload["interventions"] == []
+    assert payload["bayesian_estimates_computed"] is True
+    assert payload["carrier_frequency_source"] == (
+        "api_freqs.csv (version 2026.1)"
+    )
+    assert len(payload["estimated_risks"]) == 1
+    estimate = payload["estimated_risks"][0]
+    assert estimate["finding_id"] == "parent_only:CFTR:7:117199644:G:A"
+    assert estimate["scenario"] == "population_prior"
+    assert estimate["affected_probability"] == pytest.approx(0.01)
+    assert estimate["carrier_probability"] == pytest.approx(0.5)
+    assert estimate["unaffected_probability"] == pytest.approx(0.49)
+    assert estimate["headline_caveat"]
+    finding = payload["findings"][0]
+    assert len(finding["bayesian_estimates"]) == 1
+    assert finding["eligibility"] == "not_calculable"
+    assert finding["reason_code"] == "other_parent_status_unknown"
+    assert payload["risks"] == []
+    assert str(tmp_path) not in response.text
+    assert "private_freq_dir" not in response.text
+
+    repeated = _post(
+        api_client,
+        p1,
+        p2,
+        data={"population": "European"},
+    )
+    assert repeated.status_code == 200
+    assert repeated.json() == payload
+
+
+def test_router_annotation_status_includes_carrier_frequency_configuration(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.delenv("GENEGUARD_REFERENCE_INDEX", raising=False)
+    monkeypatch.delenv("GENEGUARD_ALLOW_LIVE_CLINVAR", raising=False)
+    monkeypatch.delenv("GENEGUARD_CARRIER_FREQUENCIES", raising=False)
+    unset = api_client.get("/consanguinity/annotation-status")
+    assert unset.status_code == 200
+    assert unset.json()["carrier_frequencies"] == {
+        "configured": False,
+        "file_name": None,
+        "versions": [],
+        "row_count": 0,
+        "population_count": 0,
+        "error": None,
+    }
+
+    secret_dir = tmp_path / "private_status_dir"
+    secret_dir.mkdir()
+    freq_path = secret_dir / "status_freqs.csv"
+    freq_path.write_text(
+        "gene,population,carrier_frequency,source,version\n"
+        "CFTR,European,0.04,gnomAD,2026.1\n"
+        "HBB,African,0.01,gnomAD,2026.1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(
+        "GENEGUARD_CARRIER_FREQUENCIES",
+        str(freq_path),
+    )
+    configured = api_client.get("/consanguinity/annotation-status")
+    assert configured.status_code == 200
+    payload = configured.json()
+    assert payload["carrier_frequencies"] == {
+        "configured": True,
+        "file_name": "status_freqs.csv",
+        "versions": ["2026.1"],
+        "row_count": 2,
+        "population_count": 2,
+        "error": None,
+    }
+    assert str(tmp_path) not in configured.text
+    assert "private_status_dir" not in configured.text
+
+    missing = secret_dir / "missing_status_freqs.csv"
+    monkeypatch.setenv(
+        "GENEGUARD_CARRIER_FREQUENCIES",
+        str(missing),
+    )
+    missing_response = api_client.get(
+        "/consanguinity/annotation-status"
+    )
+    assert missing_response.status_code == 200
+    missing_payload = missing_response.json()
+    assert missing_payload["carrier_frequencies"]["configured"] is True
+    assert missing_payload["carrier_frequencies"]["file_name"] == (
+        "missing_status_freqs.csv"
+    )
+    assert missing_payload["carrier_frequencies"]["error"]
+    assert str(tmp_path) not in missing_response.text
+    assert "private_status_dir" not in missing_response.text

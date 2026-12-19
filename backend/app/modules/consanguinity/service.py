@@ -7,6 +7,11 @@ from dataclasses import replace
 
 from .annotation_provider import AnnotationProvider
 from .assessment_builder import build_assessment_response
+from .carrier_frequencies import (
+    CarrierFrequencyError,
+    CarrierFrequencyTable,
+    load_carrier_frequencies,
+)
 from .clinvar_provider import ClinVarProvider
 from .finding_builder import build_findings
 from .offline_provider import OfflineAnnotationProvider
@@ -40,6 +45,37 @@ from .vcf_parser import (
 
 
 logger = logging.getLogger(__name__)
+
+_UNSET = object()
+
+
+def _load_carrier_frequency_table(
+    extra_warnings: list[str],
+) -> CarrierFrequencyTable | None:
+    try:
+        return load_carrier_frequencies()
+    except CarrierFrequencyError as exc:
+        message = str(exc).replace("\r", " ").replace("\n", " ").strip()
+        if not message:
+            message = "Carrier frequency file could not be loaded."
+        logger.warning(
+            "Carrier frequency file could not be loaded: %s",
+            message,
+        )
+        extra_warnings.append(
+            f"Carrier frequency file could not be loaded: {message}"
+        )
+        return None
+    except Exception:  # noqa: BLE001 - non-fatal optional feature
+        logger.warning(
+            "Carrier frequency file could not be loaded due to an "
+            "unexpected error."
+        )
+        extra_warnings.append(
+            "Carrier frequency file could not be loaded: unexpected "
+            "error."
+        )
+        return None
 
 
 def _validate_penetrance(
@@ -150,6 +186,8 @@ def assess_offspring_risk_from_vcfs(
     parent2_parse_options: VcfParseOptions | None = None,
     compute_roh: bool = True,
     roh_options: RohOptions | None = None,
+    population: str | None = None,
+    carrier_frequency_table: object = _UNSET,
 ) -> OffspringRiskAssessmentResponse:
     """
     Run the complete Module 4 offspring-risk workflow using two parental
@@ -539,6 +577,17 @@ def assess_offspring_risk_from_vcfs(
     )
 
     # ---------------------------------------------------------
+    # 5b. Optional user-supplied carrier frequencies
+    # ---------------------------------------------------------
+
+    if carrier_frequency_table is _UNSET:
+        effective_carrier_table = _load_carrier_frequency_table(
+            extra_warnings
+        )
+    else:
+        effective_carrier_table = carrier_frequency_table
+
+    # ---------------------------------------------------------
     # 6. Build overall assessment response
     # ---------------------------------------------------------
 
@@ -564,4 +613,6 @@ def assess_offspring_risk_from_vcfs(
         ),
         roh_summaries=roh_summaries,
         roh_computed=bool(roh_summaries),
+        population=population,
+        carrier_frequency_table=effective_carrier_table,
     )

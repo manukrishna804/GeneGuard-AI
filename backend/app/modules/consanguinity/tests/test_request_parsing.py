@@ -685,3 +685,46 @@ def test_parse_assessment_form_compute_roh_invalid() -> None:
         parse_assessment_form(compute_roh="maybe")
     assert error.value.field == "compute_roh"
     assert "Traceback" not in str(error.value)
+
+
+# ---------------------------------------------------------------------------
+# Step 10: population form field
+# ---------------------------------------------------------------------------
+
+
+def test_parse_assessment_form_population_defaults_and_valid() -> None:
+    defaults = parse_assessment_form()
+    assert defaults.population is None
+    assert parse_assessment_form(population="   ").population is None
+
+    form = parse_assessment_form(
+        population="  Admixed American  ",
+    )
+    assert form.population == "Admixed American"
+    assert parse_assessment_form(
+        population="A" * 50,
+    ).population == "A" * 50
+    assert parse_assessment_form(
+        population="pop_1-West 2",
+    ).population == "pop_1-West 2"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "A" * 51,
+        "European;drop",
+        "A/B",
+        "A.B",
+        "A,B",
+        "Europe\u00e9en",
+        "pop\tulation",
+        123,
+    ],
+)
+def test_parse_assessment_form_population_invalid(raw) -> None:
+    with pytest.raises(RequestFieldError) as error:
+        parse_assessment_form(population=raw)
+    assert error.value.field == "population"
+    assert "Traceback" not in str(error.value)
+    assert str(error.value)

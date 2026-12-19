@@ -9,6 +9,9 @@ import pytest
 from app.modules.consanguinity.assessment_builder import (
     build_assessment_response,
 )
+from app.modules.consanguinity.carrier_frequencies import (
+    load_carrier_frequencies,
+)
 from app.modules.consanguinity.inheritance import (
     INHERITANCE_SOURCE_CONDITION_MAPPING,
     INHERITANCE_SOURCE_VARIANT,
@@ -3001,3 +3004,551 @@ def test_service_default_roh_options_flags_insufficient_data(
         assert summary.f_roh_unavailable_reason is not None
         assert len(summary.runs) == 1
         assert ROH_INSUFFICIENT_WARNING in summary.warnings
+
+
+# ---------------------------------------------------------------------------
+# 21. Step 10: Bayesian carrier-prior estimates (additive only)
+# ---------------------------------------------------------------------------
+
+
+def _frequency_table_file(
+    tmp_path: Path,
+    rows: list[str] | None = None,
+    *,
+    name: str = "carrier_frequencies.csv",
+) -> Path:
+    path = tmp_path / name
+    header = (
+        "gene,population,carrier_frequency,source,version,"
+        "detection_rate"
+    )
+    data = rows or ["CFTR,European,0.04,gnomAD,2026.1,0.9"]
+    path.write_text(
+        "\n".join([header, *data]) + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _assert_deterministic_parts_unchanged(
+    baseline,
+    with_table,
+) -> None:
+    assert with_table.status == baseline.status
+    assert with_table.risks == baseline.risks
+    assert with_table.shared_risk_count == baseline.shared_risk_count
+    assert with_table.interventions == baseline.interventions
+    assert (
+        with_table.uncertain_variant_count
+        == baseline.uncertain_variant_count
+    )
+    assert (
+        with_table.compound_heterozygous_candidates
+        == baseline.compound_heterozygous_candidates
+    )
+    assert with_table.consanguinity_context == baseline.consanguinity_context
+    assert (
+        with_table.consanguinity_summary
+        == baseline.consanguinity_summary
+    )
+    assert with_table.family_history_context == (
+        baseline.family_history_context
+    )
+    assert with_table.unmatched_family_history == (
+        baseline.unmatched_family_history
+    )
+    assert with_table.parsing_summaries == baseline.parsing_summaries
+    assert with_table.annotation_summaries == baseline.annotation_summaries
+    assert with_table.unclassified_variant_count == (
+        baseline.unclassified_variant_count
+    )
+    assert with_table.parent_comparison_counts == (
+        baseline.parent_comparison_counts
+    )
+    assert len(with_table.findings) == len(baseline.findings)
+    for before, after in zip(baseline.findings, with_table.findings):
+        assert after.model_dump(exclude={"bayesian_estimates"}) == (
+            before.model_dump(exclude={"bayesian_estimates"})
+        )
+
+
+def test_service_parent_only_bayesian_population_prior_is_additive(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GENEGUARD_CARRIER_FREQUENCIES", raising=False)
+    p1 = write_vcf(tmp_path / "step10_p1.vcf", [_row()])
+    p2 = write_vcf(tmp_path / "step10_p2.vcf", [])
+    provider = fake_provider_cls({CFTR: _annotation()})
+    baseline = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+    )
+    assert baseline.risks == []
+    assert baseline.shared_risk_count == 0
+    assert baseline.estimated_risks == []
+    assert baseline.bayesian_estimates_computed is False
+    assert baseline.carrier_frequency_source is None
+    assert not any(
+        "Bayesian estimates are model-based approximations"
+        in limitation
+        for limitation in baseline.limitations
+    )
+
+    table = load_carrier_frequencies(
+        _frequency_table_file(tmp_path)
+    )
+    response = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+        population="European",
+        carrier_frequency_table=table,
+    )
+
+    _assert_deterministic_parts_unchanged(baseline, response)
+    assert response.risks == []
+    assert response.shared_risk_count == 0
+    assert response.interventions == []
+    assert response.warnings == baseline.warnings
+    assert response.bayesian_estimates_computed is True
+    assert response.carrier_frequency_source == (
+        "carrier_frequencies.csv (version 2026.1)"
+    )
+    assert len(response.estimated_risks) == 1
+    estimate = response.estimated_risks[0]
+    assert estimate.finding_id == "parent_only:CFTR:7:117199644:G:A"
+    assert estimate.gene == "CFTR"
+    assert estimate.condition == "Cystic fibrosis"
+    assert estimate.scenario == "population_prior"
+    assert estimate.affected_probability == pytest.approx(0.01)
+    assert estimate.carrier_probability == pytest.approx(0.5)
+    assert estimate.unaffected_probability == pytest.approx(0.49)
+    assert "c=0.04" in estimate.prior_text
+    assert "carrier_frequencies.csv" in estimate.source_text
+    assert "2026.1" in estimate.source_text
+    assert "not a deterministic result" in estimate.headline_caveat
+    assert estimate.headline_caveat == (
+        "Model-based approximation using user-supplied population "
+        "frequencies; not a deterministic result and not used for the "
+        "risk list, calculations, or recommendations."
+    )
+    finding = response.findings[0]
+    assert len(finding.bayesian_estimates) == 1
+    assert finding.bayesian_estimates[0].scenario == "population_prior"
+    assert any(
+        "Bayesian estimates are model-based approximations using "
+        "user-supplied population frequencies; they are not "
+        "deterministic results, were not used for the risk list or "
+        "recommendations, and depend on assumptions listed per "
+        "estimate."
+        == limitation
+        for limitation in response.limitations
+    )
+    assert baseline.limitations == [
+        limitation
+        for limitation in response.limitations
+        if "Bayesian estimates are model-based approximations"
+        not in limitation
+    ]
+
+    payload = response.model_dump(mode="json")
+    assert payload["estimated_risks"][0]["scenario"] == "population_prior"
+    assert payload["findings"][0]["bayesian_estimates"][0][
+        "affected_probability"
+    ] == pytest.approx(0.01)
+    assert payload["risks"] == []
+    repeated = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+        population="European",
+        carrier_frequency_table=table,
+    )
+    assert repeated.model_dump(mode="json") == payload
+
+
+def test_service_bayesian_hom_alt_and_env_loading(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = _frequency_table_file(tmp_path)
+    monkeypatch.setenv("GENEGUARD_CARRIER_FREQUENCIES", str(path))
+    p1 = write_vcf(
+        tmp_path / "hom_p1.vcf",
+        [_row(gt="1/1")],
+    )
+    p2 = write_vcf(tmp_path / "hom_p2.vcf", [])
+    provider = fake_provider_cls({CFTR: _annotation()})
+
+    response = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+        population="european",
+    )
+    assert response.risks == []
+    assert response.bayesian_estimates_computed is True
+    assert len(response.estimated_risks) == 1
+    estimate = response.estimated_risks[0]
+    assert estimate.affected_probability == pytest.approx(0.02)
+    assert estimate.carrier_probability == pytest.approx(0.98)
+    assert estimate.unaffected_probability == pytest.approx(0.0)
+    assert response.carrier_frequency_source == (
+        "carrier_frequencies.csv (version 2026.1)"
+    )
+    assert str(tmp_path) not in response.model_dump_json()
+
+
+def test_service_bayesian_tested_negative_residual_keeps_risk(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GENEGUARD_CARRIER_FREQUENCIES", raising=False)
+    p1 = write_vcf(tmp_path / "res_p1.vcf", [_row()])
+    p2 = write_vcf(tmp_path / "res_p2.vcf", [])
+    provider = fake_provider_cls({CFTR: _annotation()})
+    baseline = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+        parent2_tested_negative_genes=["CFTR"],
+    )
+    assert len(baseline.risks) == 1
+    assert baseline.risks[0].affected_probability == pytest.approx(0.0)
+    assert baseline.findings[0].eligibility == FindingEligibility.ELIGIBLE
+    assert baseline.findings[0].reason_code == EligibilityReason.CALCULATED
+
+    table = load_carrier_frequencies(
+        _frequency_table_file(tmp_path)
+    )
+    response = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+        parent1_tested_negative_genes=[],
+        parent2_tested_negative_genes=["CFTR"],
+        population="European",
+        carrier_frequency_table=table,
+    )
+    _assert_deterministic_parts_unchanged(baseline, response)
+    assert len(response.risks) == 1
+    assert response.risks[0].affected_probability == pytest.approx(0.0)
+    assert response.shared_risk_count == 1
+    assert response.interventions == []
+    assert len(response.estimated_risks) == 1
+    residual = response.estimated_risks[0]
+    assert residual.scenario == "residual_after_negative_test"
+    assert residual.affected_probability == pytest.approx(1 / 964)
+    assert "d=0.9" in residual.prior_text
+    finding = response.findings[0]
+    assert finding.eligibility == FindingEligibility.ELIGIBLE
+    assert finding.reason_code == EligibilityReason.CALCULATED
+    assert finding.calculation == baseline.findings[0].calculation
+    assert finding.bayesian_estimates[0].scenario == (
+        "residual_after_negative_test"
+    )
+    assert finding.bayesian_estimates[0].source["version"] == "2026.1"
+
+    no_rate_path = _frequency_table_file(
+        tmp_path,
+        ["CFTR,European,0.04,gnomAD,2026.1,"],
+        name="no_rate.csv",
+    )
+    no_rate = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+        parent2_tested_negative_genes=["CFTR"],
+        population="European",
+        carrier_frequency_table=load_carrier_frequencies(no_rate_path),
+    )
+    _assert_deterministic_parts_unchanged(baseline, no_rate)
+    assert no_rate.estimated_risks == []
+    assert no_rate.bayesian_estimates_computed is False
+    assert no_rate.carrier_frequency_source is None
+    assert any(
+        "detection_rate" in warning and "skipped" in warning
+        for warning in no_rate.warnings
+    )
+
+
+def test_service_bayesian_relationship_prior_added_with_population_prior(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GENEGUARD_CARRIER_FREQUENCIES", raising=False)
+    p1 = write_vcf(tmp_path / "rel_p1.vcf", [_row()])
+    p2 = write_vcf(tmp_path / "rel_p2.vcf", [])
+    provider = fake_provider_cls({CFTR: _annotation()})
+    consanguinity = ConsanguinityInfo(
+        relationship=ConsanguinityType.OTHER,
+        user_inbreeding_coefficient=0.0625,
+    )
+    baseline = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        consanguinity,
+        provider=provider,
+    )
+    table = load_carrier_frequencies(
+        _frequency_table_file(tmp_path)
+    )
+    response = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        consanguinity,
+        provider=provider,
+        population="European",
+        carrier_frequency_table=table,
+    )
+    _assert_deterministic_parts_unchanged(baseline, response)
+    assert [item.scenario for item in response.estimated_risks] == [
+        "population_prior",
+        "relationship_prior",
+    ]
+    assert response.estimated_risks[0].affected_probability == (
+        pytest.approx(0.01)
+    )
+    relationship = response.estimated_risks[1]
+    assert relationship.affected_probability == pytest.approx(0.04)
+    assert "relationship-based prior (approximation" in relationship.prior_text
+    assert "not a measurement" in relationship.prior_text
+    assert "Scenario:" in relationship.prior_text
+    finding_relationship = response.findings[0].bayesian_estimates[1]
+    assert finding_relationship.label == (
+        "Scenario: relationship-based prior (approximation; assumes the "
+        "known carrier's variant could be shared through the common "
+        "ancestry; not a measurement)"
+    )
+    assert finding_relationship.inputs["r"] == pytest.approx(0.125)
+    assert finding_relationship.inputs["c"] == pytest.approx(0.04)
+    assert finding_relationship.posterior_or_used_carrier_probability == (
+        pytest.approx(0.16)
+    )
+
+
+def test_service_bayesian_skips_without_population_or_matching_entry(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GENEGUARD_CARRIER_FREQUENCIES", raising=False)
+    p1 = write_vcf(tmp_path / "skip_p1.vcf", [_row()])
+    p2 = write_vcf(tmp_path / "skip_p2.vcf", [])
+    provider = fake_provider_cls({CFTR: _annotation()})
+    table = load_carrier_frequencies(
+        _frequency_table_file(tmp_path)
+    )
+
+    no_population = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+        carrier_frequency_table=table,
+    )
+    assert no_population.estimated_risks == []
+    assert no_population.bayesian_estimates_computed is False
+    assert no_population.findings[0].bayesian_estimates == []
+    assert any(
+        "population not specified" in warning and "CFTR" in warning
+        for warning in no_population.warnings
+    )
+
+    wrong_population = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+        population="East Asian",
+        carrier_frequency_table=table,
+    )
+    assert wrong_population.estimated_risks == []
+    assert any(
+        "not present" in warning and "East Asian" in warning
+        for warning in wrong_population.warnings
+    )
+
+    hbb_row = _row(
+        chrom="11",
+        pos=5227002,
+        ref="A",
+        alt="G",
+        info="GENE=HBB",
+    )
+    hbb_p1 = write_vcf(tmp_path / "hbb_p1.vcf", [hbb_row])
+    hbb_p2 = write_vcf(tmp_path / "hbb_p2.vcf", [])
+    hbb_provider = fake_provider_cls(
+        {
+            HBB: _annotation(
+                condition="Sickle cell disease",
+            )
+        }
+    )
+    missing_gene = assess_offspring_risk_from_vcfs(
+        str(hbb_p1),
+        str(hbb_p2),
+        provider=hbb_provider,
+        population="European",
+        carrier_frequency_table=table,
+    )
+    assert missing_gene.estimated_risks == []
+    assert any(
+        "gene is missing from the carrier-frequency table" in warning
+        and "HBB" in warning
+        for warning in missing_gene.warnings
+    )
+
+
+def test_service_bayesian_bad_frequency_file_is_nonfatal_safe_warning(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    p1 = write_vcf(tmp_path / "badfile_p1.vcf", [_row()])
+    p2 = write_vcf(tmp_path / "badfile_p2.vcf", [])
+    provider = fake_provider_cls({CFTR: _annotation()})
+    monkeypatch.delenv("GENEGUARD_CARRIER_FREQUENCIES", raising=False)
+    baseline = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+        population="European",
+    )
+
+    bad = tmp_path / "secret_folder" / "bad_freqs.csv"
+    bad.parent.mkdir()
+    bad.write_text("gene,population\nCFTR,European\n", encoding="utf-8")
+    monkeypatch.setenv("GENEGUARD_CARRIER_FREQUENCIES", str(bad))
+    response = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+        population="European",
+    )
+    _assert_deterministic_parts_unchanged(baseline, response)
+    assert response.status == "completed"
+    assert response.estimated_risks == []
+    assert response.bayesian_estimates_computed is False
+    assert response.carrier_frequency_source is None
+    assert response.findings[0].bayesian_estimates == []
+    assert any(
+        warning.startswith(
+            "Carrier frequency file could not be loaded:"
+        )
+        and "bad_freqs.csv" in warning
+        for warning in response.warnings
+    )
+    dumped = response.model_dump_json()
+    assert str(tmp_path) not in dumped
+    assert "secret_folder" not in dumped
+
+    missing = tmp_path / "secret_folder" / "missing_freqs.csv"
+    monkeypatch.setenv("GENEGUARD_CARRIER_FREQUENCIES", str(missing))
+    missing_response = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+        population="European",
+    )
+    assert missing_response.status == "completed"
+    assert missing_response.estimated_risks == []
+    assert any(
+        "Carrier frequency file could not be loaded:" in warning
+        and "missing_freqs.csv" in warning
+        for warning in missing_response.warnings
+    )
+    assert str(tmp_path) not in missing_response.model_dump_json()
+
+
+def test_service_bayesian_excludes_shared_compound_het_and_dominant(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GENEGUARD_CARRIER_FREQUENCIES", raising=False)
+    table = load_carrier_frequencies(
+        _frequency_table_file(tmp_path)
+    )
+    shared_p1 = write_vcf(tmp_path / "shared_p1.vcf", [_row()])
+    shared_p2 = write_vcf(tmp_path / "shared_p2.vcf", [_row()])
+    provider = fake_provider_cls({CFTR: _annotation()})
+    shared = assess_offspring_risk_from_vcfs(
+        str(shared_p1),
+        str(shared_p2),
+        provider=provider,
+        population="European",
+        carrier_frequency_table=table,
+    )
+    assert shared.risks[0].affected_probability == pytest.approx(0.25)
+    assert shared.estimated_risks == []
+    assert shared.bayesian_estimates_computed is False
+    assert shared.findings[0].bayesian_estimates == []
+
+    compound_p1 = write_vcf(
+        tmp_path / "compound_p1.vcf",
+        [_row()],
+    )
+    compound_p2 = write_vcf(
+        tmp_path / "compound_p2.vcf",
+        [
+            _row(
+                pos=CFTR_2[1],
+                ref=CFTR_2[2],
+                alt=CFTR_2[3],
+            )
+        ],
+    )
+    compound_provider = fake_provider_cls(
+        {CFTR: _annotation(), CFTR_2: _annotation()}
+    )
+    compound = assess_offspring_risk_from_vcfs(
+        str(compound_p1),
+        str(compound_p2),
+        provider=compound_provider,
+        population="European",
+        carrier_frequency_table=table,
+    )
+    assert any(
+        finding.finding_type
+        == FindingType.SAME_GENE_DIFFERENT_VARIANT
+        for finding in compound.findings
+    )
+    assert compound.estimated_risks == []
+    assert all(
+        finding.bayesian_estimates == []
+        for finding in compound.findings
+    )
+
+    dominant_p1 = write_vcf(
+        tmp_path / "dominant_p1.vcf",
+        [_row()],
+    )
+    dominant_p2 = write_vcf(tmp_path / "dominant_p2.vcf", [])
+    dominant_provider = fake_provider_cls(
+        {
+            CFTR: _annotation(
+                inheritance="Autosomal dominant",
+            )
+        }
+    )
+    dominant = assess_offspring_risk_from_vcfs(
+        str(dominant_p1),
+        str(dominant_p2),
+        provider=dominant_provider,
+        population="European",
+        carrier_frequency_table=table,
+    )
+    assert dominant.estimated_risks == []
+    assert dominant.findings[0].bayesian_estimates == []

@@ -2,6 +2,11 @@ from __future__ import annotations
 
 from typing import List, Optional
 
+from .bayesian_priors import (
+    apply_bayesian_estimates,
+    build_estimate_summaries,
+    carrier_frequency_source_from_findings,
+)
 from .compound_heterozygous import find_same_gene_different_variants
 from .consanguinity_context import (
     apply_consanguinity_context,
@@ -305,6 +310,8 @@ def build_assessment_response(
     tested_negative_genes_supplied: bool | None = None,
     roh_summaries: List[RohSummaryModel] | None = None,
     roh_computed: bool = False,
+    carrier_frequency_table: object | None = None,
+    population: str | None = None,
 ) -> OffspringRiskAssessmentResponse:
     """
     Build the overall Module 4 offspring-risk assessment.
@@ -344,6 +351,38 @@ def build_assessment_response(
                 findings,
                 roh_summary_list,
             )
+
+    # ---------------------------------------------------------
+    # Additive, model-based Bayesian carrier-prior estimates.
+    # These never alter deterministic findings, risks,
+    # interventions, or legacy fields.
+    # ---------------------------------------------------------
+
+    bayesian_warnings: List[str] = []
+    if findings is not None and carrier_frequency_table is not None:
+        relatedness_r = None
+        if consanguinity_summary.basis in {
+            "relationship_expectation",
+            "user_supplied",
+        }:
+            relatedness_r = (
+                consanguinity_summary.expected_parental_relatedness
+            )
+        findings = apply_bayesian_estimates(
+            findings,
+            carrier_frequency_table,
+            population,
+            relatedness_r,
+            warnings=bayesian_warnings,
+        )
+
+    estimated_risks = build_estimate_summaries(findings)
+    bayesian_estimates_computed = bool(estimated_risks)
+    carrier_frequency_source = (
+        carrier_frequency_source_from_findings(findings)
+        if bayesian_estimates_computed and findings is not None
+        else None
+    )
 
     limitations = [
         "Risk calculations are based on the available variant "
@@ -629,6 +668,9 @@ def build_assessment_response(
     for warning in extra_list:
         add_warning(warning)
 
+    for warning in bayesian_warnings:
+        add_warning(warning)
+
     if link_result is not None:
         for warning in link_result.warnings:
             add_warning(warning)
@@ -684,6 +726,15 @@ def build_assessment_response(
         limitations.append(
             "Runs of homozygosity describe each parent's own "
             "autozygosity and do not change calculated probabilities."
+        )
+
+    if bayesian_estimates_computed:
+        limitations.append(
+            "Bayesian estimates are model-based approximations using "
+            "user-supplied population frequencies; they are not "
+            "deterministic results, were not used for the risk list or "
+            "recommendations, and depend on assumptions listed per "
+            "estimate."
         )
 
     if family_history_supplied:
@@ -875,6 +926,9 @@ def build_assessment_response(
         consanguinity_summary=consanguinity_summary,
         roh_summaries=roh_summary_list,
         roh_computed=roh_did_run,
+        estimated_risks=estimated_risks,
+        bayesian_estimates_computed=bayesian_estimates_computed,
+        carrier_frequency_source=carrier_frequency_source,
         family_history_context=family_history_context,
         unmatched_family_history=(
             list(link_result.unmatched)

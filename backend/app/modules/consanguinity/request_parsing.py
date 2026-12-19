@@ -33,6 +33,9 @@ MAX_ROH_MIN_LENGTH_MB = 10.0
 DEFAULT_ROH_MIN_SITES = 25
 MIN_ROH_MIN_SITES = 5
 MAX_ROH_MIN_SITES = 1000
+MAX_POPULATION_LENGTH = 50
+
+_POPULATION_PATTERN = re.compile(r"^[A-Za-z0-9 _-]+$")
 
 _AFFECTED_RELATIVE_TEXT_FIELDS = (
     "relationship",
@@ -90,6 +93,7 @@ class ParsedAssessmentForm:
     compute_roh: bool
     roh_min_length_mb: float
     roh_min_sites: int
+    population: str | None = None
 
 
 def _normalize_token(raw: str) -> str:
@@ -581,6 +585,42 @@ def parse_roh_min_sites(
     return value
 
 
+def parse_population(
+    raw: str | None,
+) -> str | None:
+    """
+    Parse the optional population label used for Bayesian carrier priors.
+
+    Accepts at most 50 characters consisting of ASCII letters, digits,
+    spaces, hyphens, and underscores. Blank input means the population was
+    not specified. No population is auto-selected when omitted.
+    """
+
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise RequestFieldError(
+            "population",
+            "population must be a string.",
+        )
+    token = raw.strip()
+    if not token:
+        return None
+    if len(token) > MAX_POPULATION_LENGTH:
+        raise RequestFieldError(
+            "population",
+            f"population must not exceed {MAX_POPULATION_LENGTH} "
+            "characters.",
+        )
+    if not _POPULATION_PATTERN.fullmatch(token):
+        raise RequestFieldError(
+            "population",
+            "population may contain only letters, digits, spaces, "
+            "hyphens, and underscores.",
+        )
+    return token
+
+
 def parse_assessment_form(
     *,
     relationship: str | None = None,
@@ -601,6 +641,7 @@ def parse_assessment_form(
     compute_roh: str | None = None,
     roh_min_length_mb: str | float | None = None,
     roh_min_sites: str | int | None = None,
+    population: str | None = None,
 ) -> ParsedAssessmentForm:
     return ParsedAssessmentForm(
         relationship=parse_consanguinity_relationship(relationship),
@@ -653,6 +694,7 @@ def parse_assessment_form(
             roh_min_length_mb
         ),
         roh_min_sites=parse_roh_min_sites(roh_min_sites),
+        population=parse_population(population),
     )
 
 
