@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -44,6 +44,34 @@ class HealthStatus(str, Enum):
     AFFECTED = "affected"
     UNAFFECTED = "unaffected"
     UNKNOWN = "unknown"
+
+
+class FindingType(str, Enum):
+    SHARED_VARIANT = "shared_variant"
+    PARENT_ONLY = "parent_only"
+    SAME_GENE_DIFFERENT_VARIANT = "same_gene_different_variant"
+    UNCERTAIN_VARIANT = "uncertain_variant"
+    UNASSIGNED_VARIANT = "unassigned_variant"
+
+
+class FindingEligibility(str, Enum):
+    ELIGIBLE = "eligible"
+    NOT_CALCULABLE = "not_calculable"
+    EXCLUDED = "excluded"
+    PENDING_EVALUATION = "pending_evaluation"
+
+
+class EligibilityReason(str, Enum):
+    CALCULATED = "calculated"
+    CALCULATED_TRANSMISSION_ONLY = "calculated_transmission_only"
+    UNCERTAIN_CLASSIFICATION = "uncertain_classification"
+    NO_GENE_ASSIGNED = "no_gene_assigned"
+    INHERITANCE_UNKNOWN = "inheritance_unknown"
+    PARENT_GENOTYPE_UNKNOWN = "parent_genotype_unknown"
+    OTHER_PARENT_STATUS_UNKNOWN = "other_parent_status_unknown"
+    OTHER_PARENT_UNCERTAIN_VARIANT = "other_parent_uncertain_variant"
+    PENDING_COMPOUND_HET_EVALUATION = "pending_compound_het_evaluation"
+    ENGINE_NOT_CALCULABLE = "engine_not_calculable"
 
 
 class VcfSkipReason(str, Enum):
@@ -306,6 +334,171 @@ class OffspringRiskResult(BaseModel):
 
     explanation: str
 
+    finding_id: Optional[str] = None
+
+
+# ============================================================
+# FINDINGS / EVIDENCE MODEL
+# ============================================================
+
+class FindingVariant(BaseModel):
+    """
+    Summary of one variant inside a risk finding.
+    """
+
+    variant_id: Optional[str] = None
+
+    gene: Optional[str] = None
+
+    variant_name: Optional[str] = None
+
+    classification: VariantClassification = (
+        VariantClassification.UNKNOWN
+    )
+
+    zygosity: Zygosity = Zygosity.UNKNOWN
+
+    genotype: Optional[str] = None
+
+    condition: Optional[str] = None
+
+    inheritance: Optional[str] = None
+
+    evidence_sources: List[str] = Field(
+        default_factory=list
+    )
+
+    quality: Optional[float] = None
+
+    filter_status: Optional[str] = None
+
+    read_depth: Optional[int] = None
+
+    original_representation: Optional[str] = None
+
+
+class FindingCalculation(BaseModel):
+    """
+    Detailed offspring calculation attached to an eligible finding.
+    """
+
+    parent1_genotype: str = "unknown"
+
+    parent2_genotype: str = "unknown"
+
+    genotype_probabilities: dict[str, float] = Field(
+        default_factory=dict
+    )
+
+    by_offspring_sex: dict[str, dict[str, float]] = Field(
+        default_factory=dict
+    )
+
+    affected_probability: Optional[float] = None
+
+    carrier_probability: Optional[float] = None
+
+    unaffected_probability: Optional[float] = None
+
+    clinical_affected_probability: Optional[float] = None
+
+    transmission_probability: Optional[float] = None
+
+    assumptions: List[str] = Field(
+        default_factory=list
+    )
+
+    trace: List[str] = Field(
+        default_factory=list
+    )
+
+
+class RiskFinding(BaseModel):
+    """
+    A structured, evidence-aware finding produced by the
+    Module 4 pipeline.
+    """
+
+    finding_id: str
+
+    finding_type: FindingType
+
+    gene: Optional[str] = None
+
+    condition: Optional[str] = None
+
+    inheritance: Optional[str] = None
+
+    inheritance_source: Optional[str] = None
+
+    parent1_status: Optional[str] = None
+
+    parent2_status: Optional[str] = None
+
+    parent1_variants: List[FindingVariant] = Field(
+        default_factory=list
+    )
+
+    parent2_variants: List[FindingVariant] = Field(
+        default_factory=list
+    )
+
+    eligibility: FindingEligibility
+
+    reason_code: EligibilityReason
+
+    reason: str
+
+    calculation: Optional[FindingCalculation] = None
+
+    caveats: List[str] = Field(
+        default_factory=list
+    )
+
+
+class VcfParseSummary(BaseModel):
+    """
+    Parsing diagnostics for one parental VCF file.
+    """
+
+    parent: Literal["parent1", "parent2"]
+
+    sample_name: Optional[str] = None
+
+    genome_build: str = "unknown"
+
+    genome_build_evidence: Optional[str] = None
+
+    records_read: int = 0
+
+    variants_returned: int = 0
+
+    reference_genotype_records: int = 0
+
+    skipped_counts: dict[str, int] = Field(
+        default_factory=dict
+    )
+
+    warnings: List[str] = Field(
+        default_factory=list
+    )
+
+
+class AnnotationSummary(BaseModel):
+    """
+    Annotation outcome summary for one parent.
+    """
+
+    parent: Literal["parent1", "parent2"]
+
+    variants_total: int = 0
+
+    annotated: int = 0
+
+    not_found: int = 0
+
+    failed: int = 0
+
 
 # ============================================================
 # INTERVENTION / PRECONCEPTION RECOMMENDATION
@@ -392,6 +585,28 @@ class OffspringRiskAssessmentResponse(BaseModel):
 
     limitations: List[str] = Field(
         default_factory=list
+    )
+
+    findings: List[RiskFinding] = Field(
+        default_factory=list
+    )
+
+    parsing_summaries: List[VcfParseSummary] = Field(
+        default_factory=list
+    )
+
+    annotation_summaries: List[AnnotationSummary] = Field(
+        default_factory=list
+    )
+
+    warnings: List[str] = Field(
+        default_factory=list
+    )
+
+    unclassified_variant_count: int = 0
+
+    parent_comparison_counts: dict[str, int] = Field(
+        default_factory=dict
     )
 
 

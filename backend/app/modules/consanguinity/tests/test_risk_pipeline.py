@@ -119,13 +119,6 @@ def test_same_variant_with_chr_prefix_difference_is_shared(
     assert len(risks) == 1
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "uncertain_variant_count is hardcoded to 0 in "
-        "build_assessment_response."
-    ),
-)
 def test_uncertain_variant_count_reflects_vus_variants(
     make_variant: Callable[..., GeneticVariant],
 ) -> None:

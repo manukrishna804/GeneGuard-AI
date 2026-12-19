@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import List
 
 from .genetics_engine import (
@@ -26,6 +27,65 @@ def _to_engine_sex(sex: ParentSex | None) -> Sex:
     return Sex.UNKNOWN
 
 
+@dataclass(frozen=True)
+class ParentRoleAssignment:
+    """
+    Mapping of parent1/parent2 to maternal/paternal roles and engine sexes.
+    """
+
+    parent1_is_mother: bool
+    mother_sex: Sex
+    father_sex: Sex
+
+
+def resolve_parent_roles(
+    mode: InheritanceMode,
+    parent1_sex: ParentSex,
+    parent2_sex: ParentSex,
+) -> ParentRoleAssignment | None:
+    """
+    Resolve maternal/paternal roles for the given inheritance mode.
+
+    For X-linked and mitochondrial modes, one female and one male parent are
+    required; returns None otherwise. For autosomal modes, parent1 is
+    assigned the maternal role by convention (roles are interchangeable).
+    """
+
+    engine_sex_p1 = _to_engine_sex(parent1_sex)
+    engine_sex_p2 = _to_engine_sex(parent2_sex)
+
+    if mode in {
+        InheritanceMode.X_LINKED_RECESSIVE,
+        InheritanceMode.X_LINKED_DOMINANT,
+        InheritanceMode.MITOCHONDRIAL,
+    }:
+        if (
+            engine_sex_p1 == Sex.FEMALE
+            and engine_sex_p2 == Sex.MALE
+        ):
+            return ParentRoleAssignment(
+                parent1_is_mother=True,
+                mother_sex=Sex.FEMALE,
+                father_sex=Sex.MALE,
+            )
+        if (
+            engine_sex_p1 == Sex.MALE
+            and engine_sex_p2 == Sex.FEMALE
+        ):
+            return ParentRoleAssignment(
+                parent1_is_mother=False,
+                mother_sex=Sex.FEMALE,
+                father_sex=Sex.MALE,
+            )
+        return None
+
+    return ParentRoleAssignment(
+        parent1_is_mother=True,
+        mother_sex=engine_sex_p1,
+        father_sex=engine_sex_p2,
+    )
+
+
 def calculate_shared_variant_risks(
     parent1_variants: List[GeneticVariant],
     parent2_variants: List[GeneticVariant],
@@ -35,6 +95,10 @@ def calculate_shared_variant_risks(
     penetrance: float | None = None,
 ) -> List[VariantRiskResult]:
     """
+    Deprecated: the Module 4 service pipeline now builds findings with
+    ``finding_builder.build_findings`` instead of calling this function.
+    Retained for backward compatibility.
+
     Calculate preliminary offspring risk distributions for variants
     shared by both parents.
 
@@ -102,72 +166,48 @@ def calculate_shared_variant_risks(
         # Resolve parental roles and convert zygosity to genotypes
         # ---------------------------------------------------------
 
-        if calculation_mode in {
-            InheritanceMode.X_LINKED_RECESSIVE,
-            InheritanceMode.X_LINKED_DOMINANT,
-            InheritanceMode.MITOCHONDRIAL,
-        }:
-            if (
-                engine_sex_p1 == Sex.FEMALE
-                and engine_sex_p2 == Sex.MALE
-            ):
-                mother_variant = parent1_variant
-                father_variant = parent2_variant
-                mother_sex = Sex.FEMALE
-                father_sex = Sex.MALE
-                parent1_is_mother = True
-            elif (
-                engine_sex_p1 == Sex.MALE
-                and engine_sex_p2 == Sex.FEMALE
-            ):
-                mother_variant = parent2_variant
-                father_variant = parent1_variant
-                mother_sex = Sex.FEMALE
-                father_sex = Sex.MALE
-                parent1_is_mother = False
-            else:
-                logger.info(
-                    "Skipping risk calculation for gene=%s condition=%s: "
-                    "%s calculation requires one female and one male parent; "
-                    "got parent1_sex=%s, parent2_sex=%s",
-                    parent1_variant.gene,
-                    parent1_variant.condition,
-                    calculation_mode.value,
-                    engine_sex_p1.value,
-                    engine_sex_p2.value,
-                )
-                continue
-
-            mother_genotype = zygosity_to_genotype(
-                mother_variant.zygosity,
-                calculation_mode,
-                mother_sex,
+        role_assignment = resolve_parent_roles(
+            calculation_mode,
+            parent1_sex,
+            parent2_sex,
+        )
+        if role_assignment is None:
+            logger.info(
+                "Skipping risk calculation for gene=%s condition=%s: "
+                "%s calculation requires one female and one male parent; "
+                "got parent1_sex=%s, parent2_sex=%s",
+                parent1_variant.gene,
+                parent1_variant.condition,
+                calculation_mode.value,
+                engine_sex_p1.value,
+                engine_sex_p2.value,
             )
-            father_genotype = zygosity_to_genotype(
-                father_variant.zygosity,
-                calculation_mode,
-                father_sex,
-            )
+            continue
 
-            if parent1_is_mother:
-                parent1_genotype = mother_genotype
-                parent2_genotype = father_genotype
-            else:
-                parent1_genotype = father_genotype
-                parent2_genotype = mother_genotype
+        if role_assignment.parent1_is_mother:
+            mother_variant = parent1_variant
+            father_variant = parent2_variant
         else:
-            parent1_genotype = zygosity_to_genotype(
-                parent1_variant.zygosity,
-                calculation_mode,
-                engine_sex_p1,
-            )
-            parent2_genotype = zygosity_to_genotype(
-                parent2_variant.zygosity,
-                calculation_mode,
-                engine_sex_p2,
-            )
-            mother_genotype = parent1_genotype
-            father_genotype = parent2_genotype
+            mother_variant = parent2_variant
+            father_variant = parent1_variant
+
+        mother_genotype = zygosity_to_genotype(
+            mother_variant.zygosity,
+            calculation_mode,
+            role_assignment.mother_sex,
+        )
+        father_genotype = zygosity_to_genotype(
+            father_variant.zygosity,
+            calculation_mode,
+            role_assignment.father_sex,
+        )
+
+        if role_assignment.parent1_is_mother:
+            parent1_genotype = mother_genotype
+            parent2_genotype = father_genotype
+        else:
+            parent1_genotype = father_genotype
+            parent2_genotype = mother_genotype
 
         # ---------------------------------------------------------
         # Calculate offspring probabilities
