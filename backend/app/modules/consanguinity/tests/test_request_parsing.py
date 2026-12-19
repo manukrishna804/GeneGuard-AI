@@ -622,3 +622,66 @@ def test_read_max_vcf_mb_invalid_falls_back_with_warning(
             == DEFAULT_MAX_VCF_MB
         )
     assert "GENEGUARD_MAX_VCF_MB" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# Step 11: ROH form fields
+# ---------------------------------------------------------------------------
+
+
+def test_parse_assessment_form_roh_defaults_and_custom_values() -> None:
+    defaults = parse_assessment_form()
+    assert defaults.compute_roh is True
+    assert defaults.roh_min_length_mb == 1.0
+    assert defaults.roh_min_sites == 25
+
+    custom = parse_assessment_form(
+        compute_roh="false",
+        roh_min_length_mb="2.5",
+        roh_min_sites="100",
+    )
+    assert custom.compute_roh is False
+    assert custom.roh_min_length_mb == 2.5
+    assert custom.roh_min_sites == 100
+
+    enabled = parse_assessment_form(
+        compute_roh="true",
+        roh_min_length_mb=0.5,
+        roh_min_sites=5,
+    )
+    assert enabled.compute_roh is True
+    assert enabled.roh_min_length_mb == 0.5
+    assert enabled.roh_min_sites == 5
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["0.4", "10.1", "abc", "nan", "inf", "-1", True],
+)
+def test_parse_assessment_form_roh_min_length_invalid(raw) -> None:
+    with pytest.raises(RequestFieldError) as error:
+        parse_assessment_form(roh_min_length_mb=raw)
+    assert error.value.field == "roh_min_length_mb"
+    assert "0.5" in str(error.value)
+    assert "10" in str(error.value)
+    assert "Traceback" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["4", "1001", "abc", "1.5", "-5", True],
+)
+def test_parse_assessment_form_roh_min_sites_invalid(raw) -> None:
+    with pytest.raises(RequestFieldError) as error:
+        parse_assessment_form(roh_min_sites=raw)
+    assert error.value.field == "roh_min_sites"
+    assert "5" in str(error.value)
+    assert "1000" in str(error.value)
+    assert "Traceback" not in str(error.value)
+
+
+def test_parse_assessment_form_compute_roh_invalid() -> None:
+    with pytest.raises(RequestFieldError) as error:
+        parse_assessment_form(compute_roh="maybe")
+    assert error.value.field == "compute_roh"
+    assert "Traceback" not in str(error.value)

@@ -25,6 +25,7 @@ from .request_parsing import (
     read_max_vcf_mb,
     upload_suffix_for_filename,
 )
+from .roh import RohOptions
 from .schemas import (
     AnnotationStatusResponse,
     ConsanguinityInfo,
@@ -232,6 +233,9 @@ async def assess_vcf(
     require_pass: str | None = Form(None),
     min_depth: str | None = Form(None),
     min_genotype_quality: str | None = Form(None),
+    compute_roh: str | None = Form(None),
+    roh_min_length_mb: str | None = Form(None),
+    roh_min_sites: str | None = Form(None),
 ) -> OffspringRiskAssessmentResponse | JSONResponse:
     """
     Assess offspring genetic risk using two uploaded parental VCF files.
@@ -267,6 +271,9 @@ async def assess_vcf(
                 require_pass=require_pass,
                 min_depth=min_depth,
                 min_genotype_quality=min_genotype_quality,
+                compute_roh=compute_roh,
+                roh_min_length_mb=roh_min_length_mb,
+                roh_min_sites=roh_min_sites,
             )
             max_vcf_mb = read_max_vcf_mb(logger=logger)
             max_vcf_bytes = int(max_vcf_mb * 1024 * 1024)
@@ -311,6 +318,15 @@ async def assess_vcf(
             ),
             relationship_notes=form.relationship_notes,
         )
+        roh_options = RohOptions(
+            require_pass=form.require_pass,
+            min_depth=form.min_depth,
+            min_genotype_quality=form.min_genotype_quality,
+            min_length_bp=int(
+                round(form.roh_min_length_mb * 1_000_000)
+            ),
+            min_sites=form.roh_min_sites,
+        )
 
         try:
             result = await run_in_threadpool(
@@ -331,6 +347,8 @@ async def assess_vcf(
                 penetrance=form.penetrance,
                 parent1_parse_options=parent1_options,
                 parent2_parse_options=parent2_options,
+                compute_roh=form.compute_roh,
+                roh_options=roh_options,
             )
         except VcfParseError as exc:
             logger.info("Assessment rejected: VCF parse error")

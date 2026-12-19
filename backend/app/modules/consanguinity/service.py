@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
+from dataclasses import replace
 
 from .annotation_provider import AnnotationProvider
 from .assessment_builder import build_assessment_response
@@ -9,6 +11,15 @@ from .clinvar_provider import ClinVarProvider
 from .finding_builder import build_findings
 from .offline_provider import OfflineAnnotationProvider
 from .parent_comparison import compare_parents
+from .roh import (
+    RohOptions,
+    count_het_qualifying_inside_runs,
+    find_roh_runs,
+    read_roh_sites,
+    roh_candidate_notes,
+    summarize_roh,
+    to_summary_model,
+)
 from .schemas import (
     AnnotationSummary,
     ConsanguinityInfo,
@@ -26,6 +37,9 @@ from .vcf_parser import (
     VcfParseOptions,
     parse_vcf_detailed,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 def _validate_penetrance(
@@ -55,6 +69,49 @@ def _validate_penetrance(
 
 def _has_negative_genes(genes: list[str] | None) -> bool:
     return any(str(gene).strip() for gene in (genes or []))
+
+
+def _short_roh_error(exc: BaseException) -> str:
+    message = str(exc).replace("\r", " ").replace("\n", " ").strip()
+    if len(message) > 160:
+        message = message[:160] + "..."
+    if message:
+        return f"{type(exc).__name__}: {message}"
+    return type(exc).__name__
+
+
+def _effective_roh_options(
+    shared_options: RohOptions | None,
+    parse_options: VcfParseOptions | None,
+) -> RohOptions:
+    parse_sample = (
+        parse_options.sample if parse_options is not None else None
+    )
+    if shared_options is None:
+        return RohOptions(
+            sample=parse_sample,
+            require_pass=(
+                parse_options.require_pass
+                if parse_options is not None
+                else True
+            ),
+            min_depth=(
+                parse_options.min_depth
+                if parse_options is not None
+                else None
+            ),
+            min_genotype_quality=(
+                parse_options.min_genotype_quality
+                if parse_options is not None
+                else None
+            ),
+        )
+    sample = (
+        shared_options.sample
+        if shared_options.sample is not None
+        else parse_sample
+    )
+    return replace(shared_options, sample=sample)
 
 
 def _resolve_offline_assembly(
@@ -91,6 +148,8 @@ def assess_offspring_risk_from_vcfs(
     parse_options: VcfParseOptions | None = None,
     parent1_parse_options: VcfParseOptions | None = None,
     parent2_parse_options: VcfParseOptions | None = None,
+    compute_roh: bool = True,
+    roh_options: RohOptions | None = None,
 ) -> OffspringRiskAssessmentResponse:
     """
     Run the complete Module 4 offspring-risk workflow using two parental
@@ -265,6 +324,103 @@ def assess_offspring_risk_from_vcfs(
             )
 
     # ---------------------------------------------------------
+    # 2b. Runs-of-homozygosity genomic evidence (per parent)
+    # ---------------------------------------------------------
+
+    roh_summaries = []
+    if compute_roh:
+        roh_jobs = (
+            (
+                "parent1",
+                parent1_vcf,
+                parent1_variants,
+                parent1_result,
+                parent1_effective_options,
+            ),
+            (
+                "parent2",
+                parent2_vcf,
+                parent2_variants,
+                parent2_result,
+                parent2_effective_options,
+            ),
+        )
+        for (
+            parent_label,
+            vcf_path,
+            annotated_variants,
+            parse_result,
+            parent_parse_options,
+        ) in roh_jobs:
+            parent_roh_options = _effective_roh_options(
+                roh_options,
+                parent_parse_options,
+            )
+            try:
+                site_data = read_roh_sites(
+                    vcf_path,
+                    parent_roh_options,
+                )
+                runs = find_roh_runs(
+                    site_data.sites_by_chrom,
+                    parent_roh_options,
+                )
+                summary = summarize_roh(
+                    runs,
+                    site_data,
+                    parent_roh_options,
+                    site_data.genome_build,
+                )
+                candidates = roh_candidate_notes(
+                    annotated_variants,
+                    runs,
+                )
+                het_conflicts = (
+                    count_het_qualifying_inside_runs(
+                        annotated_variants,
+                        runs,
+                    )
+                )
+                roh_summaries.append(
+                    to_summary_model(
+                        summary,
+                        parent_label,
+                        candidates,
+                        het_conflicts,
+                    )
+                )
+            except VcfParseError as exc:
+                same_sample = (
+                    parent_roh_options.sample is not None
+                    and parse_result.sample_name
+                    == parent_roh_options.sample
+                    and str(exc).startswith("Requested sample")
+                )
+                if same_sample:
+                    setattr(exc, "parent", parent_label)
+                    raise
+                message = _short_roh_error(exc)
+                logger.warning(
+                    "ROH analysis failed for %s: %s",
+                    parent_label,
+                    message,
+                )
+                extra_warnings.append(
+                    f"ROH analysis failed for {parent_label}: "
+                    f"{message}"
+                )
+            except Exception as exc:  # noqa: BLE001 - non-fatal evidence
+                message = _short_roh_error(exc)
+                logger.exception(
+                    "ROH analysis failed for %s",
+                    parent_label,
+                )
+                extra_warnings.append(
+                    f"ROH analysis failed for {parent_label}: "
+                    f"{message}"
+                )
+
+    # ---------------------------------------------------------
     # 3. Build parent profiles
     # ---------------------------------------------------------
 
@@ -406,4 +562,6 @@ def assess_offspring_risk_from_vcfs(
             _has_negative_genes(parent1_tested_negative_genes)
             or _has_negative_genes(parent2_tested_negative_genes)
         ),
+        roh_summaries=roh_summaries,
+        roh_computed=bool(roh_summaries),
     )

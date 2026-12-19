@@ -32,6 +32,7 @@ from app.modules.consanguinity.schemas import (
     VariantClassification,
     VariantRiskResult,
 )
+from app.modules.consanguinity.roh import RohOptions
 import app.modules.consanguinity.service as service_module
 from app.modules.consanguinity.service import (
     assess_offspring_risk_from_vcfs,
@@ -2662,3 +2663,341 @@ def test_service_other_with_user_coefficient_sets_summary_and_limitation(
     )
     assert response.findings[0].consanguinity_context
     assert response.risks[0].affected_probability == pytest.approx(0.25)
+
+
+# ---------------------------------------------------------------------------
+# 21. Step 11: runs of homozygosity as additive genomic evidence
+# ---------------------------------------------------------------------------
+
+
+ROH_TARGET = ("7", 7_000_000, "G", "A")
+ROH_CANDIDATE_NOTE = (
+    "Homozygous qualifying variant located within one of this parent's "
+    "runs of homozygosity; consistent with autozygosity. This is not a "
+    "risk calculation."
+)
+ROH_INSUFFICIENT_WARNING = (
+    "Too few informative genotype calls for a reliable autozygosity "
+    "estimate"
+)
+
+
+def _synthetic_roh_rows(
+    *,
+    start: int = 1_000_000,
+    end: int = 12_000_000,
+    step: int = 20_000,
+) -> list[str]:
+    """Synthetic GRCh38 chr7 rows with one planted 4 Mb homozygous run."""
+
+    rows: list[str] = []
+    gap_left = 4_980_000 if step == 20_000 else 4_990_000
+    gap_right = 9_020_000 if step == 20_000 else 9_010_000
+    for index, position in enumerate(range(start, end + 1, step)):
+        if 5_000_000 <= position <= 9_000_000:
+            genotype = "1/1" if position == ROH_TARGET[1] else "0/0"
+        elif position in {gap_left, gap_right}:
+            genotype = "0/1"
+        elif index % 4 == 0:
+            genotype = "0/1"
+        else:
+            genotype = "0/0"
+        rows.append(_row(pos=position, gt=genotype))
+    return rows
+
+
+def _roh_annotations() -> dict:
+    return {ROH_TARGET: _annotation()}
+
+
+def test_service_roh_summaries_candidates_and_finding_context(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+) -> None:
+    rows = _synthetic_roh_rows()
+    p1 = write_vcf(tmp_path / "step11_p1.vcf", rows)
+    p2 = write_vcf(tmp_path / "step11_p2.vcf", rows)
+    provider = fake_provider_cls(_roh_annotations())
+    options = RohOptions(min_total_called_sites=500)
+
+    response = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+        roh_options=options,
+    )
+
+    assert response.roh_computed is True
+    assert [summary.parent for summary in response.roh_summaries] == [
+        "parent1",
+        "parent2",
+    ]
+    for summary in response.roh_summaries:
+        assert summary.sample_name == "SAMPLE"
+        assert summary.genome_build == "GRCh38"
+        assert summary.length_source == "reference_table"
+        assert summary.data_sufficient is True
+        assert summary.sites_kept == 551
+        assert summary.n_runs == 1
+        run = summary.runs[0]
+        assert run.chromosome == "7"
+        assert run.start == 5_000_000
+        assert run.end == 9_000_000
+        assert run.length_bp == 4_000_001
+        assert run.n_sites == 201
+        assert run.n_het_tolerated == 0
+        assert summary.total_roh_bp == 4_000_001
+        assert summary.longest_run_bp == 4_000_001
+        assert summary.size_class_counts == {
+            "1-2Mb": 0,
+            "2-5Mb": 1,
+            ">=5Mb": 0,
+        }
+        assert summary.totals["total_roh_bp"] == 4_000_001
+        assert summary.f_roh is not None
+        assert summary.f_roh == pytest.approx(
+            4_000_001 / summary.autosome_length_bp
+        )
+        assert summary.f_roh_text == f"{summary.f_roh:.3f}"
+        assert len(summary.candidates) == 1
+        candidate = summary.candidates[0]
+        assert candidate.variant_id == "7:7000000:G:A"
+        assert candidate.gene == "CFTR"
+        assert candidate.condition == "Cystic fibrosis"
+        assert (
+            candidate.run_chromosome,
+            candidate.run_start,
+            candidate.run_end,
+            candidate.run_length_bp,
+        ) == ("7", 5_000_000, 9_000_000, 4_000_001)
+        assert candidate.note == ROH_CANDIDATE_NOTE
+        assert len(summary.caveats) == 4
+        assert summary.warnings == []
+        roh_text = json.dumps(summary.model_dump(mode="json"))
+        assert "%" not in roh_text
+        assert "increased risk" not in roh_text.lower()
+
+    assert len(response.findings) == 1
+    finding = response.findings[0]
+    assert finding.finding_type == FindingType.SHARED_VARIANT
+    assert finding.roh_context == [ROH_CANDIDATE_NOTE]
+    assert any(
+        "Runs of homozygosity describe each parent's own "
+        "autozygosity and do not change calculated probabilities."
+        == limitation
+        for limitation in response.limitations
+    )
+    assert response.risks
+    assert response.risks[0].affected_probability == pytest.approx(1.0)
+    serialized = response.model_dump(mode="json")
+    assert serialized["roh_computed"] is True
+    assert len(serialized["roh_summaries"]) == 2
+    assert (
+        serialized["findings"][0]["roh_context"][0]
+        == ROH_CANDIDATE_NOTE
+    )
+
+
+def test_service_roh_enabled_vs_disabled_is_calculation_invariant(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+) -> None:
+    rows = _synthetic_roh_rows()
+    p1 = write_vcf(tmp_path / "step11_inv_p1.vcf", rows)
+    p2 = write_vcf(tmp_path / "step11_inv_p2.vcf", rows)
+    provider = fake_provider_cls(_roh_annotations())
+    options = RohOptions(min_total_called_sites=500)
+
+    enabled = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+        roh_options=options,
+        compute_roh=True,
+    )
+    disabled = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+        compute_roh=False,
+    )
+
+    assert enabled.roh_computed is True
+    assert len(enabled.roh_summaries) == 2
+    assert disabled.roh_computed is False
+    assert disabled.roh_summaries == []
+    assert all(
+        finding.roh_context == [] for finding in disabled.findings
+    )
+    assert not any(
+        "Runs of homozygosity" in limitation
+        for limitation in disabled.limitations
+    )
+    assert not any(
+        warning.startswith("ROH analysis failed")
+        for warning in disabled.warnings
+    )
+
+    assert len(enabled.findings) == len(disabled.findings)
+    for with_roh, without_roh in zip(
+        enabled.findings,
+        disabled.findings,
+    ):
+        with_roh_dict = with_roh.model_dump(mode="json")
+        without_roh_dict = without_roh.model_dump(mode="json")
+        assert with_roh_dict["roh_context"] == [ROH_CANDIDATE_NOTE]
+        assert without_roh_dict["roh_context"] == []
+        with_roh_dict["roh_context"] = []
+        assert with_roh_dict == without_roh_dict
+        assert with_roh.eligibility == without_roh.eligibility
+        assert with_roh.reason_code == without_roh.reason_code
+        assert with_roh.calculation == without_roh.calculation
+
+    assert len(enabled.risks) == len(disabled.risks)
+    for with_roh_risk, without_roh_risk in zip(
+        enabled.risks,
+        disabled.risks,
+    ):
+        assert with_roh_risk.model_dump() == (
+            without_roh_risk.model_dump()
+        )
+        assert with_roh_risk.affected_probability == pytest.approx(
+            without_roh_risk.affected_probability
+        )
+        assert with_roh_risk.carrier_probability == pytest.approx(
+            without_roh_risk.carrier_probability
+        )
+        assert with_roh_risk.unaffected_probability == pytest.approx(
+            without_roh_risk.unaffected_probability
+        )
+
+
+def test_service_roh_failure_is_non_fatal_and_warns(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows = _synthetic_roh_rows()
+    p1 = write_vcf(tmp_path / "step11_fail_p1.vcf", rows)
+    p2 = write_vcf(tmp_path / "step11_fail_p2.vcf", rows)
+    provider = fake_provider_cls(_roh_annotations())
+
+    def exploding_read(*args, **kwargs):
+        raise RuntimeError("synthetic ROH failure")
+
+    monkeypatch.setattr(
+        service_module,
+        "read_roh_sites",
+        exploding_read,
+    )
+    response = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+    )
+
+    assert response.status == "completed"
+    assert response.roh_computed is False
+    assert response.roh_summaries == []
+    assert len(response.findings) == 1
+    assert response.risks[0].affected_probability == pytest.approx(1.0)
+    assert (
+        "ROH analysis failed for parent1: RuntimeError: "
+        "synthetic ROH failure"
+    ) in response.warnings
+    assert (
+        "ROH analysis failed for parent2: RuntimeError: "
+        "synthetic ROH failure"
+    ) in response.warnings
+    assert not any(
+        "Runs of homozygosity describe each parent's own"
+        in limitation
+        for limitation in response.limitations
+    )
+
+
+def test_service_roh_and_consanguinity_side_by_side_note(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+) -> None:
+    rows = _synthetic_roh_rows()
+    p1 = write_vcf(tmp_path / "step11_cons_p1.vcf", rows)
+    p2 = write_vcf(tmp_path / "step11_cons_p2.vcf", rows)
+    provider = fake_provider_cls(_roh_annotations())
+    consanguinity = ConsanguinityInfo(
+        relationship=ConsanguinityType.FIRST_COUSIN
+    )
+
+    response = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        consanguinity,
+        provider=provider,
+        roh_options=RohOptions(min_total_called_sites=500),
+    )
+    side_by_side = [
+        warning
+        for warning in response.warnings
+        if "runs of homozygosity are separate evidence" in warning
+    ]
+    assert len(side_by_side) == 1
+    note = side_by_side[0]
+    assert "expected offspring inbreeding coefficient is 1/16" in note
+    assert "measured parental parent1 F_ROH" in note
+    assert "parent2 F_ROH" in note
+    assert "measure different things" in note
+    assert "without a combined conclusion" in note
+    assert "%" not in note
+    assert "verdict" not in note.lower()
+    assert "increased risk" not in note.lower()
+    assert any(
+        "Runs of homozygosity describe each parent's own "
+        "autozygosity and do not change calculated probabilities."
+        == limitation
+        for limitation in response.limitations
+    )
+
+    disabled = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        consanguinity,
+        provider=provider,
+        compute_roh=False,
+    )
+    assert not any(
+        "runs of homozygosity are separate evidence" in warning
+        for warning in disabled.warnings
+    )
+    assert disabled.risks[0].affected_probability == pytest.approx(
+        response.risks[0].affected_probability
+    )
+
+
+def test_service_default_roh_options_flags_insufficient_data(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+) -> None:
+    rows = _synthetic_roh_rows()
+    p1 = write_vcf(tmp_path / "step11_low_p1.vcf", rows)
+    p2 = write_vcf(tmp_path / "step11_low_p2.vcf", rows)
+    provider = fake_provider_cls(_roh_annotations())
+
+    response = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+    )
+
+    assert response.roh_computed is True
+    for summary in response.roh_summaries:
+        assert summary.data_sufficient is False
+        assert summary.f_roh is None
+        assert summary.f_roh_text is None
+        assert summary.f_roh_unavailable_reason is not None
+        assert len(summary.runs) == 1
+        assert ROH_INSUFFICIENT_WARNING in summary.warnings

@@ -31,6 +31,7 @@ from .schemas import (
     PreviousChildHistory,
     PreviousChildStatus,
     RiskFinding,
+    RohSummaryModel,
     VariantClassification,
     VariantRiskResult,
     VcfParseSummary,
@@ -219,6 +220,49 @@ def _compound_candidate_from_finding(finding: RiskFinding) -> str:
     )
 
 
+def _apply_roh_finding_context(
+    findings: List[RiskFinding],
+    roh_summaries: List[RohSummaryModel],
+) -> List[RiskFinding]:
+    candidates_by_parent: dict[str, dict[str, str]] = {}
+    for summary in roh_summaries:
+        candidates_by_parent[summary.parent] = {
+            candidate.variant_id: candidate.note
+            for candidate in summary.candidates
+        }
+
+    updated: List[RiskFinding] = []
+    for finding in findings:
+        if finding.finding_type not in {
+            FindingType.SHARED_VARIANT,
+            FindingType.PARENT_ONLY,
+        }:
+            updated.append(finding)
+            continue
+        notes = list(finding.roh_context)
+        for parent_label, variants in (
+            ("parent1", finding.parent1_variants),
+            ("parent2", finding.parent2_variants),
+        ):
+            if not variants:
+                continue
+            variant_id = variants[0].variant_id
+            if not variant_id:
+                continue
+            note = candidates_by_parent.get(parent_label, {}).get(
+                variant_id
+            )
+            if note and note not in notes:
+                notes.append(note)
+        if notes == finding.roh_context:
+            updated.append(finding)
+        else:
+            updated.append(
+                finding.model_copy(update={"roh_context": notes})
+            )
+    return updated
+
+
 def _used_tested_negative(
     findings: Optional[List[RiskFinding]],
     comparison: Optional[ParentComparisonResult],
@@ -259,6 +303,8 @@ def build_assessment_response(
     omitted_uncertain_findings: int = 0,
     extra_warnings: List[str] | None = None,
     tested_negative_genes_supplied: bool | None = None,
+    roh_summaries: List[RohSummaryModel] | None = None,
+    roh_computed: bool = False,
 ) -> OffspringRiskAssessmentResponse:
     """
     Build the overall Module 4 offspring-risk assessment.
@@ -275,6 +321,8 @@ def build_assessment_response(
     family_history_supplied = bool(family_history) or bool(
         previous_children_list
     )
+    roh_summary_list = list(roh_summaries or [])
+    roh_did_run = bool(roh_computed or roh_summary_list)
     consanguinity_summary = build_consanguinity_context(consanguinity)
     link_result: FamilyLinkResult | None = None
 
@@ -291,6 +339,11 @@ def build_assessment_response(
             findings,
             consanguinity_summary,
         )
+        if roh_summary_list:
+            findings = _apply_roh_finding_context(
+                findings,
+                roh_summary_list,
+            )
 
     limitations = [
         "Risk calculations are based on the available variant "
@@ -580,6 +633,43 @@ def build_assessment_response(
         for warning in link_result.warnings:
             add_warning(warning)
 
+    if (
+        roh_did_run
+        and consanguinity_summary.basis
+        == "relationship_expectation"
+    ):
+        expected_text = (
+            consanguinity_summary
+            .expected_offspring_inbreeding_coefficient_text
+        )
+        if expected_text is None and (
+            consanguinity_summary
+            .expected_offspring_inbreeding_coefficient
+            is not None
+        ):
+            expected_text = (
+                f"{consanguinity_summary.expected_offspring_inbreeding_coefficient:g}"
+            )
+        measured_parts = [
+            (
+                f"{summary.parent} F_ROH "
+                f"{summary.f_roh_text}"
+            )
+            for summary in roh_summary_list
+            if summary.f_roh is not None
+            and summary.f_roh_text is not None
+        ]
+        if expected_text is not None and measured_parts:
+            add_warning(
+                "Consanguinity relationship context and measured runs "
+                "of homozygosity are separate evidence: the "
+                "relationship-based expected offspring inbreeding "
+                f"coefficient is {expected_text}; measured parental "
+                f"{', '.join(measured_parts)}. These values measure "
+                "different things and are shown side by side without "
+                "a combined conclusion."
+            )
+
     # ---------------------------------------------------------
     # Dynamic limitations
     # ---------------------------------------------------------
@@ -588,6 +678,12 @@ def build_assessment_response(
         limitations.append(
             "Consanguinity is reported as context only; it does not "
             "change calculated probabilities."
+        )
+
+    if roh_did_run:
+        limitations.append(
+            "Runs of homozygosity describe each parent's own "
+            "autozygosity and do not change calculated probabilities."
         )
 
     if family_history_supplied:
@@ -777,6 +873,8 @@ def build_assessment_response(
         compound_heterozygous_candidates=compound_candidates,
         consanguinity_context=consanguinity_context,
         consanguinity_summary=consanguinity_summary,
+        roh_summaries=roh_summary_list,
+        roh_computed=roh_did_run,
         family_history_context=family_history_context,
         unmatched_family_history=(
             list(link_result.unmatched)

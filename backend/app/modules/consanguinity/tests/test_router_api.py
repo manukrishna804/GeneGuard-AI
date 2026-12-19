@@ -1687,3 +1687,361 @@ def test_router_rejects_invalid_consanguinity_context_fields(
     assert expected_fragment in body["detail"]
     assert "Traceback" not in response.text
     assert "pydantic" not in body["detail"].lower()
+
+
+# ---------------------------------------------------------------------------
+# 9. Step 11: ROH fields and summaries through API
+# ---------------------------------------------------------------------------
+
+
+ROH_API_TARGET = ("7", 7_000_000, "G", "A")
+ROH_API_NOTE = (
+    "Homozygous qualifying variant located within one of this parent's "
+    "runs of homozygosity; consistent with autozygosity. This is not a "
+    "risk calculation."
+)
+
+
+def _roh_api_rows(
+    *,
+    start: int = 1_000_000,
+    end: int = 12_000_000,
+    step: int = 20_000,
+    samples: tuple[str, ...] = ("SAMPLE",),
+    genotypes: tuple[str, ...] | None = None,
+) -> list[str]:
+    """Build synthetic chr7 ROH rows for API tests."""
+
+    rows: list[str] = []
+    for index, position in enumerate(range(start, end + 1, step)):
+        if genotypes is not None:
+            row_genotypes = genotypes
+        elif 5_000_000 <= position <= 9_000_000:
+            row_genotypes = (
+                "1/1" if position == ROH_API_TARGET[1] else "0/0",
+            )
+        elif position in {4_980_000, 4_990_000, 9_010_000, 9_020_000}:
+            row_genotypes = ("0/1",)
+        elif index % 4 == 0:
+            row_genotypes = ("0/1",)
+        else:
+            row_genotypes = ("0/0",)
+        rows.append(
+            _variant_line(
+                chrom="7",
+                pos=position,
+                ref="G",
+                alt="A",
+                samples=row_genotypes,
+            )
+        )
+    return rows
+
+
+def test_router_roh_end_to_end_with_candidate_and_side_by_side_note(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_provider_cls,
+) -> None:
+    _configure_live_provider(
+        monkeypatch,
+        fake_provider_cls,
+        {ROH_API_TARGET: _annotation()},
+    )
+    rows = _roh_api_rows(
+        start=1_000_000,
+        end=60_000_000,
+        step=10_000,
+    )
+    vcf = _vcf_text(rows)
+    response = _post(
+        api_client,
+        vcf,
+        vcf,
+        data={"relationship": "first_cousin"},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["roh_computed"] is True
+    assert len(payload["roh_summaries"]) == 2
+    for summary, parent in zip(
+        payload["roh_summaries"],
+        ("parent1", "parent2"),
+    ):
+        assert summary["parent"] == parent
+        assert summary["sample_name"] == "SAMPLE"
+        assert summary["genome_build"] == "GRCh38"
+        assert summary["length_source"] == "reference_table"
+        assert summary["data_sufficient"] is True
+        assert summary["sites_kept"] == 5901
+        assert summary["n_runs"] == 1
+        assert summary["total_roh_bp"] == 4_000_001
+        run = summary["runs"][0]
+        assert (
+            run["chromosome"],
+            run["start"],
+            run["end"],
+            run["length_bp"],
+            run["n_sites"],
+            run["n_het_tolerated"],
+        ) == ("7", 5_000_000, 9_000_000, 4_000_001, 401, 0)
+        assert summary["totals"]["total_roh_bp"] == 4_000_001
+        assert summary["f_roh"] is not None
+        assert summary["f_roh_text"] == f"{summary['f_roh']:.3f}"
+        assert summary["candidates"][0]["variant_id"] == (
+            "7:7000000:G:A"
+        )
+        assert summary["caveats"]
+        assert "%" not in json.dumps(summary)
+
+    finding = payload["findings"][0]
+    assert finding["roh_context"] == [ROH_API_NOTE]
+    assert any(
+        "Runs of homozygosity describe each parent's own "
+        "autozygosity and do not change calculated probabilities."
+        == limitation
+        for limitation in payload["limitations"]
+    )
+    side_by_side = [
+        warning
+        for warning in payload["warnings"]
+        if "runs of homozygosity are separate evidence" in warning
+    ]
+    assert len(side_by_side) == 1
+    assert "expected offspring inbreeding coefficient is 1/16" in (
+        side_by_side[0]
+    )
+    assert "parent1 F_ROH" in side_by_side[0]
+    assert "parent2 F_ROH" in side_by_side[0]
+    assert "%" not in side_by_side[0]
+    assert "%" not in json.dumps(payload["roh_summaries"])
+    assert payload["risks"][0]["affected_probability"] == pytest.approx(
+        1.0
+    )
+
+
+def test_router_roh_compute_flag_and_threshold_parameters(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_provider_cls,
+) -> None:
+    _configure_live_provider(
+        monkeypatch,
+        fake_provider_cls,
+        {ROH_API_TARGET: _annotation()},
+    )
+    vcf = _vcf_text(_roh_api_rows())
+    enabled = _post(api_client, vcf, vcf)
+    assert enabled.status_code == 200
+    enabled_payload = enabled.json()
+    assert enabled_payload["roh_computed"] is True
+    assert len(enabled_payload["roh_summaries"]) == 2
+    enabled_probability = enabled_payload["risks"][0][
+        "affected_probability"
+    ]
+
+    disabled = _post(
+        api_client,
+        vcf,
+        vcf,
+        data={"compute_roh": "false"},
+    )
+    assert disabled.status_code == 200
+    disabled_payload = disabled.json()
+    assert disabled_payload["roh_computed"] is False
+    assert disabled_payload["roh_summaries"] == []
+    assert disabled_payload["findings"][0]["roh_context"] == []
+    assert not any(
+        "Runs of homozygosity" in limitation
+        for limitation in disabled_payload["limitations"]
+    )
+    assert disabled_payload["risks"][0][
+        "affected_probability"
+    ] == pytest.approx(enabled_probability)
+
+    longer_min = _post(
+        api_client,
+        vcf,
+        vcf,
+        data={
+            "roh_min_length_mb": "5",
+            "roh_min_sites": "150",
+        },
+    )
+    assert longer_min.status_code == 200
+    longer_payload = longer_min.json()
+    assert longer_payload["roh_computed"] is True
+    for summary in longer_payload["roh_summaries"]:
+        assert summary["parameters"]["min_length_bp"] == 5_000_000
+        assert summary["parameters"]["min_sites"] == 150
+        assert summary["runs"] == []
+        assert summary["candidates"] == []
+    assert longer_payload["findings"][0]["roh_context"] == []
+    assert longer_payload["risks"][0][
+        "affected_probability"
+    ] == pytest.approx(enabled_probability)
+
+    accepted_custom = _post(
+        api_client,
+        vcf,
+        vcf,
+        data={
+            "roh_min_length_mb": "4",
+            "roh_min_sites": "150",
+        },
+    )
+    assert accepted_custom.status_code == 200
+    custom_payload = accepted_custom.json()
+    for summary in custom_payload["roh_summaries"]:
+        assert summary["parameters"]["min_length_bp"] == 4_000_000
+        assert summary["parameters"]["min_sites"] == 150
+        assert len(summary["runs"]) == 1
+        assert summary["runs"][0]["n_sites"] == 201
+    assert custom_payload["findings"][0]["roh_context"] == [
+        ROH_API_NOTE
+    ]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("compute_roh", "maybe"),
+        ("roh_min_length_mb", "0.4"),
+        ("roh_min_length_mb", "10.1"),
+        ("roh_min_length_mb", "abc"),
+        ("roh_min_sites", "4"),
+        ("roh_min_sites", "1001"),
+        ("roh_min_sites", "abc"),
+    ],
+)
+def test_router_rejects_invalid_roh_fields(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value: str,
+) -> None:
+    monkeypatch.delenv("GENEGUARD_REFERENCE_INDEX", raising=False)
+    monkeypatch.delenv("GENEGUARD_ALLOW_LIVE_CLINVAR", raising=False)
+    response = _post(
+        api_client,
+        _vcf_text([]),
+        _vcf_text([]),
+        data={field: value},
+    )
+    assert response.status_code == 422
+    body = response.json()
+    assert set(body) == {"detail"}
+    assert field in body["detail"]
+    assert "Traceback" not in response.text
+    assert "pydantic" not in body["detail"].lower()
+
+
+def test_router_roh_respects_per_parent_sample_selection(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_provider_cls,
+) -> None:
+    _configure_live_provider(
+        monkeypatch,
+        fake_provider_cls,
+        {},
+    )
+    rows: list[str] = []
+    for index, position in enumerate(
+        range(1_000_000, 12_000_001, 20_000)
+    ):
+        if 5_000_000 <= position <= 9_000_000:
+            s1_genotype = (
+                "1/1" if position == ROH_API_TARGET[1] else "0/0"
+            )
+        elif position in {4_980_000, 9_020_000}:
+            s1_genotype = "0/1"
+        elif index % 4 == 0:
+            s1_genotype = "0/1"
+        else:
+            s1_genotype = "0/0"
+        s2_genotype = "0/1" if index % 4 == 0 else "0/0"
+        rows.append(
+            _variant_line(
+                chrom="7",
+                pos=position,
+                ref="G",
+                alt="A",
+                samples=(s1_genotype, s2_genotype),
+            )
+        )
+    vcf = _vcf_text(rows, samples=("S1", "S2"))
+    response = _post(
+        api_client,
+        vcf,
+        vcf,
+        data={
+            "parent1_sample": "S2",
+            "parent2_sample": "S1",
+        },
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["roh_computed"] is True
+    summaries = payload["roh_summaries"]
+    assert [summary["sample_name"] for summary in summaries] == [
+        "S2",
+        "S1",
+    ]
+    assert [summary["parameters"]["sample"] for summary in summaries] == [
+        "S2",
+        "S1",
+    ]
+    assert summaries[0]["sites_kept"] == 551
+    assert summaries[0]["runs"] == []
+    assert summaries[1]["sites_kept"] == 551
+    assert len(summaries[1]["runs"]) == 1
+    run = summaries[1]["runs"][0]
+    assert (
+        run["chromosome"],
+        run["start"],
+        run["end"],
+        run["n_sites"],
+    ) == ("7", 5_000_000, 9_000_000, 201)
+
+
+def test_router_roh_failure_is_non_fatal_with_warning(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_provider_cls,
+) -> None:
+    _configure_live_provider(
+        monkeypatch,
+        fake_provider_cls,
+        {ROH_API_TARGET: _annotation()},
+    )
+
+    def exploding_read(*args, **kwargs):
+        raise RuntimeError("synthetic ROH failure")
+
+    monkeypatch.setattr(
+        service_module,
+        "read_roh_sites",
+        exploding_read,
+    )
+    vcf = _vcf_text(_roh_api_rows())
+    response = _post(api_client, vcf, vcf)
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "completed"
+    assert payload["roh_computed"] is False
+    assert payload["roh_summaries"] == []
+    assert payload["findings"]
+    assert any(
+        "ROH analysis failed for parent1: RuntimeError: "
+        "synthetic ROH failure" in warning
+        for warning in payload["warnings"]
+    )
+    assert any(
+        "ROH analysis failed for parent2: RuntimeError: "
+        "synthetic ROH failure" in warning
+        for warning in payload["warnings"]
+    )
+    assert payload["risks"][0]["affected_probability"] == pytest.approx(
+        1.0
+    )

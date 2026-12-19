@@ -571,6 +571,111 @@ class FamilyContextItem(BaseModel):
     match_basis: Optional[FamilyContextMatchBasis] = None
 
 
+class RohRunModel(BaseModel):
+    """
+    One called run of homozygosity on an autosome.
+    """
+
+    chromosome: str
+
+    start: int
+
+    end: int
+
+    length_bp: int
+
+    n_sites: int
+
+    n_het_tolerated: int = 0
+
+
+class RohCandidateModel(BaseModel):
+    """
+    Neutral note for a homozygous qualifying variant inside a parent's run.
+
+    This is genomic context only and never a risk calculation.
+    """
+
+    gene: Optional[str] = None
+
+    variant_id: str
+
+    condition: Optional[str] = None
+
+    run_chromosome: str
+
+    run_start: int
+
+    run_end: int
+
+    run_length_bp: int
+
+    note: str
+
+
+class RohSummaryModel(BaseModel):
+    """
+    Per-parent runs-of-homozygosity summary as genomic evidence context.
+
+    F_ROH is each parent's own autozygosity measure and does not alter
+    calculated offspring probabilities.
+    """
+
+    parent: Literal["parent1", "parent2"]
+
+    sample_name: Optional[str] = None
+
+    genome_build: str = "unknown"
+
+    genome_build_evidence: Optional[str] = None
+
+    length_source: Optional[
+        Literal["vcf_header", "reference_table"]
+    ] = None
+
+    autosome_length_bp: Optional[int] = None
+
+    parameters: dict[
+        str, int | float | bool | str | None
+    ] = Field(default_factory=dict)
+
+    runs: List[RohRunModel] = Field(default_factory=list)
+
+    total_roh_bp: int = 0
+
+    n_runs: int = 0
+
+    longest_run_bp: int = 0
+
+    size_class_counts: dict[str, int] = Field(
+        default_factory=dict
+    )
+
+    totals: dict[str, object] = Field(default_factory=dict)
+
+    f_roh: Optional[float] = None
+
+    f_roh_text: Optional[str] = None
+
+    f_roh_unavailable_reason: Optional[str] = None
+
+    data_sufficient: bool = False
+
+    sites_kept: int = 0
+
+    skipped_counts: dict[str, int] = Field(
+        default_factory=dict
+    )
+
+    candidates: List[RohCandidateModel] = Field(
+        default_factory=list
+    )
+
+    caveats: List[str] = Field(default_factory=list)
+
+    warnings: List[str] = Field(default_factory=list)
+
+
 class RiskFinding(BaseModel):
     """
     A structured, evidence-aware finding produced by the
@@ -624,6 +729,10 @@ class RiskFinding(BaseModel):
     family_history_supports: Optional[bool] = None
 
     consanguinity_context: List[str] = Field(
+        default_factory=list
+    )
+
+    roh_context: List[str] = Field(
         default_factory=list
     )
 
@@ -778,6 +887,12 @@ class OffspringRiskAssessmentResponse(BaseModel):
     consanguinity_context: Optional[str] = None
 
     consanguinity_summary: Optional[ConsanguinityContext] = None
+
+    roh_summaries: List[RohSummaryModel] = Field(
+        default_factory=list
+    )
+
+    roh_computed: bool = False
 
     family_history_context: List[str] = Field(
         default_factory=list,

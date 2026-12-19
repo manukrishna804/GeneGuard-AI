@@ -27,6 +27,12 @@ MAX_FAMILY_HISTORY_TEXT_LENGTH = 200
 MAX_RELATIONSHIP_NOTES_LENGTH = 200
 DEFAULT_MAX_VCF_MB = 50.0
 MAX_VCF_CHUNK_SIZE = 1024 * 1024
+DEFAULT_ROH_MIN_LENGTH_MB = 1.0
+MIN_ROH_MIN_LENGTH_MB = 0.5
+MAX_ROH_MIN_LENGTH_MB = 10.0
+DEFAULT_ROH_MIN_SITES = 25
+MIN_ROH_MIN_SITES = 5
+MAX_ROH_MIN_SITES = 1000
 
 _AFFECTED_RELATIVE_TEXT_FIELDS = (
     "relationship",
@@ -81,6 +87,9 @@ class ParsedAssessmentForm:
     require_pass: bool
     min_depth: int | None
     min_genotype_quality: int | None
+    compute_roh: bool
+    roh_min_length_mb: float
+    roh_min_sites: int
 
 
 def _normalize_token(raw: str) -> str:
@@ -499,6 +508,79 @@ def parse_previous_children(
     )
 
 
+def parse_roh_min_length_mb(
+    raw: str | float | int | None,
+) -> float:
+    if raw is None:
+        return DEFAULT_ROH_MIN_LENGTH_MB
+    if isinstance(raw, bool):
+        raise RequestFieldError(
+            "roh_min_length_mb",
+            "roh_min_length_mb must be a number between 0.5 and 10.",
+        )
+    if isinstance(raw, str):
+        token = raw.strip()
+        if not token:
+            return DEFAULT_ROH_MIN_LENGTH_MB
+        source: Any = token
+    else:
+        source = raw
+    try:
+        value = float(source)
+    except (TypeError, ValueError) as exc:
+        raise RequestFieldError(
+            "roh_min_length_mb",
+            "roh_min_length_mb must be a number between 0.5 and 10.",
+        ) from exc
+    if (
+        not math.isfinite(value)
+        or not (
+            MIN_ROH_MIN_LENGTH_MB
+            <= value
+            <= MAX_ROH_MIN_LENGTH_MB
+        )
+    ):
+        raise RequestFieldError(
+            "roh_min_length_mb",
+            "roh_min_length_mb must be between 0.5 and 10; "
+            f"got {value!r}.",
+        )
+    return value
+
+
+def parse_roh_min_sites(
+    raw: str | int | None,
+) -> int:
+    if raw is None:
+        return DEFAULT_ROH_MIN_SITES
+    if isinstance(raw, bool):
+        raise RequestFieldError(
+            "roh_min_sites",
+            "roh_min_sites must be an integer between 5 and 1000.",
+        )
+    if isinstance(raw, int):
+        value = raw
+    else:
+        token = str(raw).strip()
+        if not token:
+            return DEFAULT_ROH_MIN_SITES
+        if not re.fullmatch(r"[+-]?\d+", token):
+            raise RequestFieldError(
+                "roh_min_sites",
+                "roh_min_sites must be an integer between 5 and 1000.",
+            )
+        value = int(token)
+    if not (
+        MIN_ROH_MIN_SITES <= value <= MAX_ROH_MIN_SITES
+    ):
+        raise RequestFieldError(
+            "roh_min_sites",
+            "roh_min_sites must be between 5 and 1000; "
+            f"got {value!r}.",
+        )
+    return value
+
+
 def parse_assessment_form(
     *,
     relationship: str | None = None,
@@ -516,6 +598,9 @@ def parse_assessment_form(
     require_pass: str | None = None,
     min_depth: str | None = None,
     min_genotype_quality: str | None = None,
+    compute_roh: str | None = None,
+    roh_min_length_mb: str | float | None = None,
+    roh_min_sites: str | int | None = None,
 ) -> ParsedAssessmentForm:
     return ParsedAssessmentForm(
         relationship=parse_consanguinity_relationship(relationship),
@@ -559,6 +644,15 @@ def parse_assessment_form(
             min_genotype_quality,
             "min_genotype_quality",
         ),
+        compute_roh=parse_optional_bool(
+            compute_roh,
+            "compute_roh",
+            default=True,
+        ),
+        roh_min_length_mb=parse_roh_min_length_mb(
+            roh_min_length_mb
+        ),
+        roh_min_sites=parse_roh_min_sites(roh_min_sites),
     )
 
 
