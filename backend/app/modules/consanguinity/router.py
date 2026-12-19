@@ -218,6 +218,8 @@ async def assess_vcf(
     parent1_vcf: UploadFile = File(...),
     parent2_vcf: UploadFile = File(...),
     relationship: str = Form("unknown"),
+    user_inbreeding_coefficient: str | None = Form(None),
+    relationship_notes: str | None = Form(None),
     family_history: str = Form("[]"),
     previous_children: str = Form("[]"),
     parent1_sex: str | None = Form(None),
@@ -245,6 +247,10 @@ async def assess_vcf(
         try:
             form = parse_assessment_form(
                 relationship=relationship,
+                user_inbreeding_coefficient=(
+                    user_inbreeding_coefficient
+                ),
+                relationship_notes=relationship_notes,
                 family_history=family_history,
                 previous_children=previous_children,
                 parent1_sex=parent1_sex,
@@ -299,7 +305,11 @@ async def assess_vcf(
             min_genotype_quality=form.min_genotype_quality,
         )
         consanguinity = ConsanguinityInfo(
-            relationship=form.relationship
+            relationship=form.relationship,
+            user_inbreeding_coefficient=(
+                form.user_inbreeding_coefficient
+            ),
+            relationship_notes=form.relationship_notes,
         )
 
         try:

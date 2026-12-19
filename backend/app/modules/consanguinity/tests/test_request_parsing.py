@@ -21,7 +21,9 @@ from app.modules.consanguinity.request_parsing import (
     parse_parent_sex,
     parse_penetrance,
     parse_previous_children,
+    parse_relationship_notes,
     parse_tested_negative_genes,
+    parse_user_inbreeding_coefficient,
     read_max_vcf_mb,
     upload_suffix_for_filename,
 )
@@ -510,6 +512,63 @@ def test_parse_assessment_form_propagates_field_error() -> None:
     with pytest.raises(RequestFieldError) as error:
         parse_assessment_form(min_depth="-5")
     assert error.value.field == "min_depth"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        None,
+        "",
+        "  ",
+        "0",
+        "0.5",
+        "0.125",
+        0.25,
+    ],
+)
+def test_parse_user_inbreeding_coefficient_valid(raw) -> None:
+    expected = None if raw in (None, "", "  ") else float(raw)
+    assert parse_user_inbreeding_coefficient(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["-0.1", "0.51", "abc", "nan", "inf", True],
+)
+def test_parse_user_inbreeding_coefficient_invalid(raw) -> None:
+    with pytest.raises(RequestFieldError) as error:
+        parse_user_inbreeding_coefficient(raw)
+    assert error.value.field == "user_inbreeding_coefficient"
+    assert "0.5" in str(error.value)
+    assert "Traceback" not in str(error.value)
+
+
+def test_parse_relationship_notes_trim_bound_and_errors() -> None:
+    assert parse_relationship_notes(None) is None
+    assert parse_relationship_notes("   ") is None
+    assert parse_relationship_notes("  Family-reported.  ") == (
+        "Family-reported."
+    )
+    assert parse_relationship_notes("x" * 200) == "x" * 200
+    with pytest.raises(RequestFieldError) as error:
+        parse_relationship_notes("x" * 201)
+    assert error.value.field == "relationship_notes"
+    assert "200" in str(error.value)
+
+
+def test_parse_assessment_form_step8_fields_and_new_relationship() -> None:
+    form = parse_assessment_form(
+        relationship="double_first_cousin",
+        user_inbreeding_coefficient="0.125",
+        relationship_notes="Family-reported.",
+    )
+    assert form.relationship == ConsanguinityType.DOUBLE_FIRST_COUSIN
+    assert form.user_inbreeding_coefficient == 0.125
+    assert form.relationship_notes == "Family-reported."
+
+    with pytest.raises(RequestFieldError) as error:
+        parse_assessment_form(user_inbreeding_coefficient="0.6")
+    assert error.value.field == "user_inbreeding_coefficient"
 
 
 @pytest.mark.parametrize(

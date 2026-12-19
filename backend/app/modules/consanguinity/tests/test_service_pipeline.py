@@ -2529,3 +2529,136 @@ def test_service_family_history_condition_normalization_and_no_fuzzy_match(
     assert near_match.findings[0].family_history_supports is False
     assert near_match.findings[0].family_context == []
     assert len(near_match.unmatched_family_history) == 1
+
+
+# ---------------------------------------------------------------------------
+# 20. Step 8: consanguinity context is additive context only
+# ---------------------------------------------------------------------------
+
+
+def test_service_consanguinity_context_never_changes_calculated_values(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+) -> None:
+    row = _row()
+    p1 = write_vcf(tmp_path / "step8_p1.vcf", [row])
+    p2 = write_vcf(tmp_path / "step8_p2.vcf", [row])
+    provider = fake_provider_cls({CFTR: _annotation()})
+
+    unrelated = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        ConsanguinityInfo(relationship=ConsanguinityType.UNRELATED),
+        provider=provider,
+    )
+    first_cousin = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        ConsanguinityInfo(relationship=ConsanguinityType.FIRST_COUSIN),
+        provider=provider,
+    )
+    second_cousin = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        ConsanguinityInfo(relationship=ConsanguinityType.SECOND_COUSIN),
+        provider=provider,
+    )
+
+    assert unrelated.consanguinity_summary is not None
+    assert unrelated.consanguinity_summary.basis == "none"
+    assert unrelated.consanguinity_context == (
+        "No consanguineous relationship was reported."
+    )
+    assert not any(
+        "Consanguinity is reported as context only" in limitation
+        for limitation in unrelated.limitations
+    )
+    assert unrelated.findings[0].consanguinity_context == []
+
+    for response, relationship in (
+        (first_cousin, ConsanguinityType.FIRST_COUSIN),
+        (second_cousin, ConsanguinityType.SECOND_COUSIN),
+    ):
+        assert response.consanguinity_summary is not None
+        assert response.consanguinity_summary.relationship == (
+            relationship.value
+        )
+        assert response.consanguinity_summary.basis == (
+            "relationship_expectation"
+        )
+        assert response.findings[0].consanguinity_context == [
+            "Because the parents are related, a shared recessive "
+            "variant is more plausible than for unrelated parents; "
+            "this note does not change the calculated probability."
+        ]
+        assert any(
+            "Consanguinity is reported as context only" in limitation
+            for limitation in response.limitations
+        )
+        assert len(response.findings) == len(unrelated.findings)
+        assert len(response.risks) == len(unrelated.risks)
+        for before, after in zip(
+            unrelated.findings,
+            response.findings,
+        ):
+            assert after.eligibility == before.eligibility
+            assert after.reason_code == before.reason_code
+            assert after.reason == before.reason
+            assert after.calculation == before.calculation
+        for before, after in zip(unrelated.risks, response.risks):
+            assert after.affected_probability == pytest.approx(
+                before.affected_probability
+            )
+            assert after.carrier_probability == pytest.approx(
+                before.carrier_probability
+            )
+            assert after.unaffected_probability == pytest.approx(
+                before.unaffected_probability
+            )
+            assert after.explanation == before.explanation
+        assert response.model_dump(mode="json")
+        assert response.model_dump(mode="json")[
+            "consanguinity_summary"
+        ]["relationship"] == relationship.value
+
+
+def test_service_other_with_user_coefficient_sets_summary_and_limitation(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+) -> None:
+    row = _row()
+    p1 = write_vcf(tmp_path / "step8_other_p1.vcf", [row])
+    p2 = write_vcf(tmp_path / "step8_other_p2.vcf", [row])
+    provider = fake_provider_cls({CFTR: _annotation()})
+
+    response = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        ConsanguinityInfo(
+            relationship=ConsanguinityType.OTHER,
+            user_inbreeding_coefficient=0.125,
+            relationship_notes="Family-reported.",
+        ),
+        provider=provider,
+    )
+
+    summary = response.consanguinity_summary
+    assert summary is not None
+    assert summary.basis == "user_supplied"
+    assert summary.expected_offspring_inbreeding_coefficient == (
+        pytest.approx(0.125)
+    )
+    assert summary.expected_offspring_inbreeding_coefficient_text == "1/8"
+    assert summary.expected_parental_relatedness == pytest.approx(0.25)
+    assert any(
+        "provided by the user and is unverified" in caveat
+        for caveat in summary.caveats
+    )
+    assert any(
+        "Consanguinity is reported as context only" in limitation
+        for limitation in response.limitations
+    )
+    assert response.findings[0].consanguinity_context
+    assert response.risks[0].affected_probability == pytest.approx(0.25)

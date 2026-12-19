@@ -36,6 +36,12 @@ class ConsanguinityType(str, Enum):
     UNRELATED = "unrelated"
     FIRST_COUSIN = "first_cousin"
     SECOND_COUSIN = "second_cousin"
+    THIRD_COUSIN = "third_cousin"
+    FIRST_COUSIN_ONCE_REMOVED = "first_cousin_once_removed"
+    SECOND_COUSIN_ONCE_REMOVED = "second_cousin_once_removed"
+    DOUBLE_FIRST_COUSIN = "double_first_cousin"
+    HALF_SIBLING = "half_sibling"
+    UNCLE_NIECE = "uncle_niece"
     OTHER = "other"
     UNKNOWN = "unknown"
 
@@ -318,6 +324,58 @@ class ConsanguinityInfo(BaseModel):
         )
     )
 
+    user_inbreeding_coefficient: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=0.5,
+        description=(
+            "User-supplied offspring inbreeding coefficient, honored "
+            "only when relationship is 'other'"
+        ),
+    )
+
+    relationship_notes: Optional[str] = Field(
+        default=None,
+        max_length=200,
+        description=(
+            "Optional notes about the reported relationship, honored "
+            "only when relationship is 'other'"
+        ),
+    )
+
+
+class ConsanguinityContext(BaseModel):
+    """
+    Pure relationship-based context summary. Never used to alter
+    calculated probabilities.
+    """
+
+    relationship: str
+
+    label: str
+
+    basis: Literal[
+        "relationship_expectation",
+        "user_supplied",
+        "none",
+    ] = "none"
+
+    expected_parental_relatedness: Optional[float] = None
+
+    expected_parental_relatedness_text: Optional[str] = None
+
+    expected_offspring_inbreeding_coefficient: Optional[float] = None
+
+    expected_offspring_inbreeding_coefficient_text: Optional[str] = None
+
+    interpretation: List[str] = Field(
+        default_factory=list
+    )
+
+    caveats: List[str] = Field(
+        default_factory=list
+    )
+
 
 # ============================================================
 # PREVIOUS PREGNANCY / CHILD INFORMATION
@@ -565,6 +623,10 @@ class RiskFinding(BaseModel):
 
     family_history_supports: Optional[bool] = None
 
+    consanguinity_context: List[str] = Field(
+        default_factory=list
+    )
+
 
 class VcfParseSummary(BaseModel):
     """
@@ -714,6 +776,8 @@ class OffspringRiskAssessmentResponse(BaseModel):
     )
 
     consanguinity_context: Optional[str] = None
+
+    consanguinity_summary: Optional[ConsanguinityContext] = None
 
     family_history_context: List[str] = Field(
         default_factory=list,

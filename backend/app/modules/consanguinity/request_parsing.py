@@ -24,6 +24,7 @@ MAX_PREVIOUS_CHILDREN_BYTES = 100 * 1024
 MAX_AFFECTED_RELATIVES = 200
 MAX_PREVIOUS_CHILDREN = 50
 MAX_FAMILY_HISTORY_TEXT_LENGTH = 200
+MAX_RELATIONSHIP_NOTES_LENGTH = 200
 DEFAULT_MAX_VCF_MB = 50.0
 MAX_VCF_CHUNK_SIZE = 1024 * 1024
 
@@ -66,6 +67,8 @@ class RequestFieldError(ValueError):
 @dataclass(frozen=True)
 class ParsedAssessmentForm:
     relationship: ConsanguinityType
+    user_inbreeding_coefficient: float | None
+    relationship_notes: str | None
     family_history: list[FamilyHistoryEntry]
     previous_children: list[PreviousChildHistory]
     parent1_sex: ParentSex
@@ -228,6 +231,61 @@ def parse_penetrance(
             f"penetrance must be between 0 and 1; got {value!r}.",
         )
     return value
+
+
+def parse_user_inbreeding_coefficient(
+    raw: str | float | int | None,
+) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise RequestFieldError(
+            "user_inbreeding_coefficient",
+            "user_inbreeding_coefficient must be between 0 and 0.5.",
+        )
+    if isinstance(raw, str):
+        token = raw.strip()
+        if not token:
+            return None
+        source: Any = token
+    else:
+        source = raw
+    try:
+        value = float(source)
+    except (TypeError, ValueError) as exc:
+        raise RequestFieldError(
+            "user_inbreeding_coefficient",
+            "user_inbreeding_coefficient must be a number between 0 and 0.5.",
+        ) from exc
+    if not math.isfinite(value) or not (0.0 <= value <= 0.5):
+        raise RequestFieldError(
+            "user_inbreeding_coefficient",
+            f"user_inbreeding_coefficient must be between 0 and 0.5; "
+            f"got {value!r}.",
+        )
+    return value
+
+
+def parse_relationship_notes(
+    raw: str | None,
+) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise RequestFieldError(
+            "relationship_notes",
+            "relationship_notes must be a string.",
+        )
+    token = raw.strip()
+    if not token:
+        return None
+    if len(token) > MAX_RELATIONSHIP_NOTES_LENGTH:
+        raise RequestFieldError(
+            "relationship_notes",
+            f"relationship_notes must not exceed "
+            f"{MAX_RELATIONSHIP_NOTES_LENGTH} characters.",
+        )
+    return token
 
 
 def _validate_gene_symbol(
@@ -444,6 +502,8 @@ def parse_previous_children(
 def parse_assessment_form(
     *,
     relationship: str | None = None,
+    user_inbreeding_coefficient: str | float | None = None,
+    relationship_notes: str | None = None,
     family_history: str | None = "[]",
     previous_children: str | None = "[]",
     parent1_sex: str | None = None,
@@ -459,6 +519,12 @@ def parse_assessment_form(
 ) -> ParsedAssessmentForm:
     return ParsedAssessmentForm(
         relationship=parse_consanguinity_relationship(relationship),
+        user_inbreeding_coefficient=parse_user_inbreeding_coefficient(
+            user_inbreeding_coefficient
+        ),
+        relationship_notes=parse_relationship_notes(
+            relationship_notes
+        ),
         family_history=parse_family_history(family_history),
         previous_children=parse_previous_children(previous_children),
         parent1_sex=parse_parent_sex(parent1_sex, "parent1_sex"),

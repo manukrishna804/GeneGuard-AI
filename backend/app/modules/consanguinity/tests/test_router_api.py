@@ -1513,3 +1513,177 @@ def test_router_step7_shuffled_family_history_output_is_deterministic(
     assert first.status_code == 200
     assert shuffled.status_code == 200
     assert first.json() == shuffled.json()
+
+
+# ---------------------------------------------------------------------------
+# 8. Step 8: consanguinity context through API
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("relationship", "expected_relatedness_text", "expected_f_text"),
+    [
+        ("third_cousin", "1/128", "1/256"),
+        ("first_cousin_once_removed", "1/16", "1/32"),
+        ("second_cousin_once_removed", "1/64", "1/128"),
+        ("double_first_cousin", "1/4", "1/8"),
+        ("half_sibling", "1/4", "1/8"),
+        ("uncle_niece", "1/4", "1/8"),
+    ],
+)
+def test_router_accepts_new_relationship_values_and_summary(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_provider_cls,
+    relationship: str,
+    expected_relatedness_text: str,
+    expected_f_text: str,
+) -> None:
+    _configure_live_provider(
+        monkeypatch,
+        fake_provider_cls,
+        {CFTR: _annotation()},
+    )
+    response = _post(
+        api_client,
+        _vcf_text([_variant_line()]),
+        _vcf_text([_variant_line()]),
+        data={"relationship": relationship},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    summary = payload["consanguinity_summary"]
+    assert summary["relationship"] == relationship
+    assert summary["basis"] == "relationship_expectation"
+    assert summary["expected_parental_relatedness_text"] == (
+        expected_relatedness_text
+    )
+    assert summary["expected_offspring_inbreeding_coefficient_text"] == (
+        expected_f_text
+    )
+    assert summary["interpretation"]
+    assert summary["caveats"]
+    assert "%" not in json.dumps(summary)
+    assert payload["findings"][0]["consanguinity_context"]
+    assert any(
+        "Consanguinity is reported as context only" in limitation
+        for limitation in payload["limitations"]
+    )
+    assert payload["risks"][0]["affected_probability"] == pytest.approx(
+        0.25
+    )
+
+
+def test_router_other_relationship_user_coefficient_and_notes(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_provider_cls,
+) -> None:
+    _configure_live_provider(
+        monkeypatch,
+        fake_provider_cls,
+        {CFTR: _annotation()},
+    )
+    p1 = _vcf_text([_variant_line()])
+    p2 = _vcf_text([_variant_line()])
+
+    without_coefficient = _post(
+        api_client,
+        p1,
+        p2,
+        data={
+            "relationship": "other",
+            "relationship_notes": "Community ancestry.",
+        },
+    )
+    assert without_coefficient.status_code == 200
+    no_coefficient_summary = without_coefficient.json()[
+        "consanguinity_summary"
+    ]
+    assert no_coefficient_summary["basis"] == "none"
+    assert no_coefficient_summary["expected_parental_relatedness"] is None
+    assert any(
+        "Community ancestry." in sentence
+        for sentence in no_coefficient_summary["interpretation"]
+    )
+    assert not any(
+        "Consanguinity is reported as context only" in limitation
+        for limitation in without_coefficient.json()["limitations"]
+    )
+
+    with_coefficient = _post(
+        api_client,
+        p1,
+        p2,
+        data={
+            "relationship": "other",
+            "user_inbreeding_coefficient": "0.125",
+            "relationship_notes": "Family-reported.",
+        },
+    )
+    assert with_coefficient.status_code == 200
+    payload = with_coefficient.json()
+    summary = payload["consanguinity_summary"]
+    assert summary["basis"] == "user_supplied"
+    assert summary["expected_offspring_inbreeding_coefficient"] == (
+        pytest.approx(0.125)
+    )
+    assert summary["expected_parental_relatedness"] == pytest.approx(0.25)
+    assert any(
+        "provided by the user and is unverified" in caveat
+        for caveat in summary["caveats"]
+    )
+    assert any(
+        "Family-reported." in sentence
+        for sentence in summary["interpretation"]
+    )
+    assert payload["findings"][0]["consanguinity_context"]
+    assert any(
+        "Consanguinity is reported as context only" in limitation
+        for limitation in payload["limitations"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected_fragment"),
+    [
+        (
+            "user_inbreeding_coefficient",
+            "0.6",
+            "user_inbreeding_coefficient",
+        ),
+        (
+            "user_inbreeding_coefficient",
+            "-0.1",
+            "user_inbreeding_coefficient",
+        ),
+        (
+            "user_inbreeding_coefficient",
+            "abc",
+            "user_inbreeding_coefficient",
+        ),
+        ("relationship_notes", "x" * 201, "relationship_notes"),
+        ("relationship", "second_cousin_twice_removed", "relationship"),
+    ],
+)
+def test_router_rejects_invalid_consanguinity_context_fields(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value: str,
+    expected_fragment: str,
+) -> None:
+    monkeypatch.delenv("GENEGUARD_REFERENCE_INDEX", raising=False)
+    monkeypatch.delenv("GENEGUARD_ALLOW_LIVE_CLINVAR", raising=False)
+    response = _post(
+        api_client,
+        _vcf_text([]),
+        _vcf_text([]),
+        data={field: value},
+    )
+    assert response.status_code == 422
+    body = response.json()
+    assert set(body) == {"detail"}
+    assert expected_fragment in body["detail"]
+    assert "Traceback" not in response.text
+    assert "pydantic" not in body["detail"].lower()

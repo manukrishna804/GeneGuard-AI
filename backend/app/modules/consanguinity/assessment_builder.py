@@ -3,6 +3,10 @@ from __future__ import annotations
 from typing import List, Optional
 
 from .compound_heterozygous import find_same_gene_different_variants
+from .consanguinity_context import (
+    apply_consanguinity_context,
+    build_consanguinity_context,
+)
 from .family_context import FamilyLinkResult, link_family_history
 from .genetics_engine import InheritanceMode
 from .inheritance import INHERITANCE_SOURCE_CONDITION_MAPPING
@@ -271,6 +275,7 @@ def build_assessment_response(
     family_history_supplied = bool(family_history) or bool(
         previous_children_list
     )
+    consanguinity_summary = build_consanguinity_context(consanguinity)
     link_result: FamilyLinkResult | None = None
 
     if findings is not None and family_history_supplied:
@@ -280,6 +285,12 @@ def build_assessment_response(
             previous_children_list,
         )
         findings = link_result.findings_updated
+
+    if findings is not None:
+        findings = apply_consanguinity_context(
+            findings,
+            consanguinity_summary,
+        )
 
     limitations = [
         "Risk calculations are based on the available variant "
@@ -387,6 +398,20 @@ def build_assessment_response(
                 "A second-cousin relationship was reported. "
                 "This is considered contextual information and "
                 "is not applied as a fixed multiplier to the "
+                "calculated Mendelian probabilities."
+            )
+        elif consanguinity.relationship.value in {
+            "third_cousin",
+            "first_cousin_once_removed",
+            "second_cousin_once_removed",
+            "double_first_cousin",
+            "half_sibling",
+            "uncle_niece",
+        }:
+            consanguinity_context = (
+                f"A {consanguinity_summary.label} relationship was "
+                "reported. This is considered contextual information "
+                "and is not applied as a fixed multiplier to the "
                 "calculated Mendelian probabilities."
             )
         elif consanguinity.relationship.value == "other":
@@ -558,6 +583,12 @@ def build_assessment_response(
     # ---------------------------------------------------------
     # Dynamic limitations
     # ---------------------------------------------------------
+
+    if consanguinity_summary.basis != "none":
+        limitations.append(
+            "Consanguinity is reported as context only; it does not "
+            "change calculated probabilities."
+        )
 
     if family_history_supplied:
         limitations.append(
@@ -745,6 +776,7 @@ def build_assessment_response(
         uncertain_variant_count=uncertain_variant_count,
         compound_heterozygous_candidates=compound_candidates,
         consanguinity_context=consanguinity_context,
+        consanguinity_summary=consanguinity_summary,
         family_history_context=family_history_context,
         unmatched_family_history=(
             list(link_result.unmatched)
