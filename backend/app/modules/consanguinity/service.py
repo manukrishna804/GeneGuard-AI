@@ -20,7 +20,11 @@ from .schemas import (
     VcfParseSummary,
 )
 from .variant_annotation import AnnotationReport, annotate_variants_with_report
-from .vcf_parser import VcfParseOptions, parse_vcf_detailed
+from .vcf_parser import (
+    VcfParseError,
+    VcfParseOptions,
+    parse_vcf_detailed,
+)
 
 
 def _validate_penetrance(
@@ -83,6 +87,8 @@ def assess_offspring_risk_from_vcfs(
     parent2_tested_negative_genes: list[str] | None = None,
     penetrance: float | None = None,
     parse_options: VcfParseOptions | None = None,
+    parent1_parse_options: VcfParseOptions | None = None,
+    parent2_parse_options: VcfParseOptions | None = None,
 ) -> OffspringRiskAssessmentResponse:
     """
     Run the complete Module 4 offspring-risk workflow using two parental
@@ -100,14 +106,32 @@ def assess_offspring_risk_from_vcfs(
     # 1. Parse parental VCF files with diagnostics
     # ---------------------------------------------------------
 
-    parent1_result = parse_vcf_detailed(
-        parent1_vcf,
-        options=parse_options,
+    parent1_effective_options = (
+        parent1_parse_options
+        if parent1_parse_options is not None
+        else parse_options
     )
-    parent2_result = parse_vcf_detailed(
-        parent2_vcf,
-        options=parse_options,
+    parent2_effective_options = (
+        parent2_parse_options
+        if parent2_parse_options is not None
+        else parse_options
     )
+    try:
+        parent1_result = parse_vcf_detailed(
+            parent1_vcf,
+            options=parent1_effective_options,
+        )
+    except VcfParseError as exc:
+        setattr(exc, "parent", "parent1")
+        raise
+    try:
+        parent2_result = parse_vcf_detailed(
+            parent2_vcf,
+            options=parent2_effective_options,
+        )
+    except VcfParseError as exc:
+        setattr(exc, "parent", "parent2")
+        raise
 
     # ---------------------------------------------------------
     # 2. Resolve annotation provider and annotate variants

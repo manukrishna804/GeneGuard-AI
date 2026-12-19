@@ -511,6 +511,32 @@ class AnnotationSummary(BaseModel):
     assembly: Optional[str] = None
 
 
+class AnnotationStatusResponse(BaseModel):
+    """
+    Read-only summary of the configured annotation source and limits.
+    """
+
+    configured: bool
+
+    source: Literal["offline_index", "live_clinvar", "none"]
+
+    index_file_name: Optional[str] = None
+
+    indexed_at: Optional[str] = None
+
+    row_counts: dict[str, int] = Field(default_factory=dict)
+
+    source_file_names: List[str] = Field(default_factory=list)
+
+    error: Optional[str] = None
+
+    default_assembly: str = "GRCh38"
+
+    live_clinvar_enabled: bool = False
+
+    max_vcf_mb: float = 50.0
+
+
 # ============================================================
 # INTERVENTION / PRECONCEPTION RECOMMENDATION
 # ============================================================

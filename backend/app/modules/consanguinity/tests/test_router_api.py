@@ -1,0 +1,1089 @@
+from __future__ import annotations
+
+import gzip
+import json
+import logging
+import tempfile
+from pathlib import Path
+from typing import Any, Callable
+
+import pytest
+
+pytest.importorskip("httpx")
+fastapi = pytest.importorskip("fastapi")
+pytest.importorskip("multipart")
+from fastapi import FastAPI  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+import app.modules.consanguinity.router as router_module  # noqa: E402
+import app.modules.consanguinity.service as service_module  # noqa: E402
+from app.modules.consanguinity.router import router  # noqa: E402
+from app.modules.consanguinity.schemas import (  # noqa: E402
+    ParentSex,
+    VariantClassification,
+)
+from app.modules.consanguinity.tests.synthetic_reference import (  # noqa: E402
+    build_synthetic_index,
+    clinvar_row,
+)
+
+
+CFTR = ("7", 117199644, "G", "A")
+X_LINKED = ("X", 1000, "A", "G")
+
+
+def _annotation(
+    classification: VariantClassification = (
+        VariantClassification.PATHOGENIC
+    ),
+    condition: str | None = "Cystic fibrosis",
+    inheritance: str | None = "Autosomal recessive",
+    evidence_sources: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "classification": classification,
+        "condition": condition,
+        "inheritance": inheritance,
+        "evidence_sources": (
+            list(evidence_sources)
+            if evidence_sources is not None
+            else ["ClinVar"]
+        ),
+    }
+
+
+def _variant_line(
+    *,
+    chrom: str = "7",
+    pos: int = 117199644,
+    ref: str = "G",
+    alt: str = "A",
+    flt: str = "PASS",
+    info: str = "GENE=CFTR",
+    fmt: str = "GT",
+    samples: tuple[str, ...] = ("0/1",),
+) -> str:
+    columns = [
+        chrom,
+        str(pos),
+        ".",
+        ref,
+        alt,
+        ".",
+        flt,
+        info,
+        fmt,
+        *samples,
+    ]
+    return "\t".join(columns)
+
+
+def _vcf_text(
+    rows: list[str],
+    *,
+    reference: str | None = "GRCh38",
+    samples: tuple[str, ...] = ("SAMPLE",),
+    extra_header: tuple[str, ...] = (),
+) -> str:
+    lines = ["##fileformat=VCFv4.2"]
+    if reference is not None:
+        lines.append(f"##reference={reference}")
+    lines.extend(extra_header)
+    header = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT"
+    if samples:
+        header += "\t" + "\t".join(samples)
+    lines.append(header)
+    lines.extend(rows)
+    return "\n".join(lines) + "\n"
+
+
+def _post(
+    client: TestClient,
+    p1: bytes | str,
+    p2: bytes | str,
+    *,
+    p1_name: str = "parent1.vcf",
+    p2_name: str = "parent2.vcf",
+    data: dict[str, str] | None = None,
+):
+    p1_bytes = p1.encode("utf-8") if isinstance(p1, str) else p1
+    p2_bytes = p2.encode("utf-8") if isinstance(p2, str) else p2
+    form: dict[str, str] = {
+        "relationship": "unrelated",
+        "family_history": "[]",
+    }
+    if data:
+        form.update(data)
+    return client.post(
+        "/consanguinity/assess-vcf",
+        files={
+            "parent1_vcf": (
+                p1_name,
+                p1_bytes,
+                "application/octet-stream",
+            ),
+            "parent2_vcf": (
+                p2_name,
+                p2_bytes,
+                "application/octet-stream",
+            ),
+        },
+        data=form,
+    )
+
+
+def _configure_live_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_provider_cls,
+    annotations: dict[tuple, dict[str, Any]],
+) -> list:
+    monkeypatch.delenv("GENEGUARD_REFERENCE_INDEX", raising=False)
+    monkeypatch.setenv("GENEGUARD_ALLOW_LIVE_CLINVAR", "1")
+    monkeypatch.delenv("GENEGUARD_MAX_VCF_MB", raising=False)
+    created: list = []
+
+    def factory():
+        provider = fake_provider_cls(annotations)
+        created.append(provider)
+        return provider
+
+    monkeypatch.setattr(service_module, "ClinVarProvider", factory)
+    return created
+
+
+@pytest.fixture
+def api_client() -> TestClient:
+    app = FastAPI()
+    app.include_router(router)
+    with TestClient(app) as client:
+        yield client
+
+
+def _redirect_temp_files(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    real_named_temp = tempfile.NamedTemporaryFile
+
+    def factory(*args, **kwargs):
+        kwargs["dir"] = str(tmp_path)
+        return real_named_temp(*args, **kwargs)
+
+    monkeypatch.setattr(
+        router_module.tempfile,
+        "NamedTemporaryFile",
+        factory,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Legacy request and new optional fields
+# ---------------------------------------------------------------------------
+
+
+def test_router_legacy_four_field_request_still_works(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_provider_cls,
+) -> None:
+    _configure_live_provider(
+        monkeypatch,
+        fake_provider_cls,
+        {CFTR: _annotation()},
+    )
+    p1 = _vcf_text([_variant_line()])
+    p2 = _vcf_text([_variant_line()])
+
+    response = api_client.post(
+        "/consanguinity/assess-vcf",
+        files={
+            "parent1_vcf": ("parent1.vcf", p1.encode(), "text/plain"),
+            "parent2_vcf": ("parent2.vcf", p2.encode(), "text/plain"),
+        },
+        data={
+            "relationship": "unrelated",
+            "family_history": json.dumps([]),
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "completed"
+    assert payload["shared_risk_count"] == 1
+    assert payload["risks"][0]["gene"] == "CFTR"
+    assert payload["risks"][0]["affected_probability"] == pytest.approx(
+        0.25
+    )
+    assert payload["consanguinity_context"] == (
+        "No consanguineous relationship was reported."
+    )
+    assert payload["family_history_context"] == []
+    assert payload["findings"][0]["finding_type"] == "shared_variant"
+    assert payload["findings"][0]["eligibility"] == "eligible"
+    assert payload["parsing_summaries"][0]["parent"] == "parent1"
+    assert payload["annotation_summaries"][0]["annotated"] == 1
+    assert payload["annotation_summaries"][0][
+        "annotation_source"
+    ] == "live_clinvar"
+    assert isinstance(payload["warnings"], list)
+    assert payload["unclassified_variant_count"] == 0
+    assert payload["parent_comparison_counts"]["shared_variants"] == 1
+
+
+def test_router_parent_only_negative_genes_through_api(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_provider_cls,
+) -> None:
+    _configure_live_provider(
+        monkeypatch,
+        fake_provider_cls,
+        {CFTR: _annotation()},
+    )
+    p1 = _vcf_text([_variant_line()])
+    p2 = _vcf_text([])
+
+    with_negative = _post(
+        api_client,
+        p1,
+        p2,
+        data={"parent2_tested_negative_genes": "CFTR"},
+    )
+    assert with_negative.status_code == 200
+    payload = with_negative.json()
+    assert len(payload["risks"]) == 1
+    assert payload["risks"][0]["finding_id"].startswith("parent_only:")
+    assert payload["risks"][0]["affected_probability"] == pytest.approx(
+        0.0
+    )
+    assert payload["risks"][0]["carrier_probability"] == pytest.approx(
+        0.5
+    )
+    assert payload["findings"][0]["eligibility"] == "eligible"
+    assert payload["findings"][0]["reason_code"] == "calculated"
+
+    without_negative = _post(api_client, p1, p2)
+    assert without_negative.status_code == 200
+    without_payload = without_negative.json()
+    assert without_payload["risks"] == []
+    finding = without_payload["findings"][0]
+    assert finding["finding_type"] == "parent_only"
+    assert finding["eligibility"] == "not_calculable"
+    assert finding["reason_code"] == "other_parent_status_unknown"
+
+
+def test_router_x_linked_sex_dependency_through_api(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_provider_cls,
+) -> None:
+    _configure_live_provider(
+        monkeypatch,
+        fake_provider_cls,
+        {
+            X_LINKED: _annotation(
+                condition="Duchenne muscular dystrophy",
+                inheritance="X-linked recessive",
+            )
+        },
+    )
+    female_row = _variant_line(
+        chrom="X",
+        pos=1000,
+        ref="A",
+        alt="G",
+        info="GENE=DMD",
+        samples=("0/1",),
+    )
+    male_row = _variant_line(
+        chrom="X",
+        pos=1000,
+        ref="A",
+        alt="G",
+        info="GENE=DMD",
+        samples=("1",),
+    )
+    p1 = _vcf_text([female_row])
+    p2 = _vcf_text([male_row])
+
+    with_sex = _post(
+        api_client,
+        p1,
+        p2,
+        data={
+            "parent1_sex": "female",
+            "parent2_sex": "male",
+        },
+    )
+    assert with_sex.status_code == 200
+    with_payload = with_sex.json()
+    assert len(with_payload["risks"]) == 1
+    assert with_payload["findings"][0]["eligibility"] == "eligible"
+    assert with_payload["findings"][0]["reason_code"] == "calculated"
+    assert set(
+        with_payload["findings"][0]["calculation"][
+            "by_offspring_sex"
+        ]
+    ) == {"male", "female"}
+
+    without_sex = _post(api_client, p1, p2)
+    assert without_sex.status_code == 200
+    without_payload = without_sex.json()
+    assert without_payload["risks"] == []
+    finding = without_payload["findings"][0]
+    assert finding["eligibility"] == "not_calculable"
+    assert finding["reason_code"] == "parent_genotype_unknown"
+    assert "requires one female and one male parent" in finding[
+        "reason"
+    ]
+
+
+def test_router_penetrance_passthrough_and_validation(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_provider_cls,
+) -> None:
+    _configure_live_provider(
+        monkeypatch,
+        fake_provider_cls,
+        {CFTR: _annotation()},
+    )
+    p1 = _vcf_text([_variant_line()])
+    p2 = _vcf_text([_variant_line()])
+
+    response = _post(
+        api_client,
+        p1,
+        p2,
+        data={"penetrance": "0.8"},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["risks"][0]["affected_probability"] == pytest.approx(
+        0.25
+    )
+    clinical = payload["findings"][0]["calculation"][
+        "clinical_affected_probability"
+    ]
+    assert clinical == pytest.approx(0.2)
+
+    for bad_penetrance in ("1.5", "-0.1", "abc"):
+        invalid = _post(
+            api_client,
+            p1,
+            p2,
+            data={"penetrance": bad_penetrance},
+        )
+        assert invalid.status_code == 422
+        body = invalid.json()
+        assert set(body) == {"detail"}
+        assert "penetrance" in body["detail"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected_fragment"),
+    [
+        ("parent1_sex", "other", "parent1_sex"),
+        ("parent2_sex", "other", "parent2_sex"),
+        (
+            "parent1_tested_negative_genes",
+            "CFTR$",
+            "parent1_tested_negative_genes",
+        ),
+        (
+            "parent2_tested_negative_genes",
+            '["CFTR", 4]',
+            "parent2_tested_negative_genes",
+        ),
+        (
+            "parent1_tested_negative_genes",
+            ",".join(f"G{i}" for i in range(501)),
+            "500",
+        ),
+        ("family_history", "{bad", "family_history"),
+        ("family_history", "{}", "family_history"),
+        ("relationship", "siblings", "relationship"),
+        ("require_pass", "maybe", "require_pass"),
+        ("min_depth", "-1", "min_depth"),
+        ("min_genotype_quality", "abc", "min_genotype_quality"),
+    ],
+)
+def test_router_rejects_invalid_form_fields(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value: str,
+    expected_fragment: str,
+) -> None:
+    monkeypatch.delenv("GENEGUARD_REFERENCE_INDEX", raising=False)
+    monkeypatch.delenv("GENEGUARD_ALLOW_LIVE_CLINVAR", raising=False)
+    response = _post(
+        api_client,
+        _vcf_text([_variant_line()]),
+        _vcf_text([_variant_line()]),
+        data={field: value},
+    )
+    assert response.status_code == 422
+    body = response.json()
+    assert set(body) == {"detail"}
+    assert isinstance(body["detail"], str)
+    assert expected_fragment in body["detail"]
+    assert "Traceback" not in response.text
+
+
+def test_router_rejects_oversize_family_history(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GENEGUARD_REFERENCE_INDEX", raising=False)
+    monkeypatch.delenv("GENEGUARD_ALLOW_LIVE_CLINVAR", raising=False)
+    oversize = "[" + (" " * (100 * 1024)) + "]"
+    response = _post(
+        api_client,
+        _vcf_text([]),
+        _vcf_text([]),
+        data={"family_history": oversize},
+    )
+    assert response.status_code == 422
+    body = response.json()
+    assert set(body) == {"detail"}
+    assert "family_history" in body["detail"]
+    assert "100 KB" in body["detail"]
+
+
+# ---------------------------------------------------------------------------
+# 2. Upload handling and parse errors
+# ---------------------------------------------------------------------------
+
+
+def test_router_rejects_wrong_extension_and_empty_upload(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GENEGUARD_REFERENCE_INDEX", raising=False)
+    monkeypatch.delenv("GENEGUARD_ALLOW_LIVE_CLINVAR", raising=False)
+    vcf = _vcf_text([_variant_line()])
+
+    wrong_p1 = _post(
+        api_client,
+        vcf,
+        vcf,
+        p1_name="parent1.txt",
+    )
+    assert wrong_p1.status_code == 422
+    assert set(wrong_p1.json()) == {"detail"}
+    assert "parent1_vcf" in wrong_p1.json()["detail"]
+
+    wrong_p2 = _post(
+        api_client,
+        vcf,
+        vcf,
+        p2_name="parent2.vcf.bak",
+    )
+    assert wrong_p2.status_code == 422
+    assert "parent2_vcf" in wrong_p2.json()["detail"]
+
+    empty_p1 = _post(api_client, b"", vcf)
+    assert empty_p1.status_code == 422
+    assert "parent1_vcf" in empty_p1.json()["detail"]
+    assert "empty" in empty_p1.json()["detail"]
+
+    empty_p2 = _post(api_client, vcf, b"")
+    assert empty_p2.status_code == 422
+    assert "parent2_vcf" in empty_p2.json()["detail"]
+    assert "empty" in empty_p2.json()["detail"]
+
+
+def test_router_rejects_oversize_upload_with_413(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GENEGUARD_REFERENCE_INDEX", raising=False)
+    monkeypatch.delenv("GENEGUARD_ALLOW_LIVE_CLINVAR", raising=False)
+    monkeypatch.setenv("GENEGUARD_MAX_VCF_MB", "0.001")
+    small = _vcf_text([])
+    oversize = _vcf_text(
+        [],
+        extra_header=("##padding=" + "A" * 4096,),
+    )
+
+    response_p1 = _post(api_client, oversize, small)
+    assert response_p1.status_code == 413
+    assert set(response_p1.json()) == {"detail"}
+    assert "parent1_vcf" in response_p1.json()["detail"]
+
+    response_p2 = _post(api_client, small, oversize)
+    assert response_p2.status_code == 413
+    assert "parent2_vcf" in response_p2.json()["detail"]
+
+
+def test_router_invalid_max_vcf_env_falls_back_to_default(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.delenv("GENEGUARD_REFERENCE_INDEX", raising=False)
+    monkeypatch.delenv("GENEGUARD_ALLOW_LIVE_CLINVAR", raising=False)
+    monkeypatch.setenv("GENEGUARD_MAX_VCF_MB", "not-a-number")
+    with caplog.at_level(
+        logging.WARNING,
+        logger="app.modules.consanguinity.router",
+    ):
+        response = api_client.get(
+            "/consanguinity/annotation-status"
+        )
+    assert response.status_code == 200
+    assert response.json()["max_vcf_mb"] == pytest.approx(50.0)
+    assert "GENEGUARD_MAX_VCF_MB" in caplog.text
+
+
+def test_router_malformed_vcf_422_identifies_parent(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GENEGUARD_REFERENCE_INDEX", raising=False)
+    monkeypatch.delenv("GENEGUARD_ALLOW_LIVE_CLINVAR", raising=False)
+    valid = _vcf_text([_variant_line()])
+    malformed = "##fileformat=VCFv4.2\n"
+
+    p1_bad = _post(api_client, malformed, valid)
+    assert p1_bad.status_code == 422
+    assert p1_bad.json() == {
+        "detail": "No #CHROM header line found in VCF.",
+        "parent": "parent1",
+    }
+
+    p2_bad = _post(api_client, valid, malformed)
+    assert p2_bad.status_code == 422
+    assert p2_bad.json() == {
+        "detail": "No #CHROM header line found in VCF.",
+        "parent": "parent2",
+    }
+
+
+def test_router_gzip_and_bom_crlf_uploads_work(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_provider_cls,
+) -> None:
+    _configure_live_provider(
+        monkeypatch,
+        fake_provider_cls,
+        {CFTR: _annotation()},
+    )
+    vcf = _vcf_text([_variant_line()])
+
+    gz_response = _post(
+        api_client,
+        gzip.compress(vcf.encode("utf-8")),
+        vcf.encode("utf-8"),
+        p1_name="parent1.VCF.GZ",
+        p2_name="parent2.vcf",
+    )
+    assert gz_response.status_code == 200
+    assert len(gz_response.json()["risks"]) == 1
+
+    bom_crlf = (
+        b"\xef\xbb\xbf" + vcf.replace("\n", "\r\n").encode("utf-8")
+    )
+    bom_response = _post(
+        api_client,
+        bom_crlf,
+        bom_crlf,
+        p1_name="parent1.vcf",
+        p2_name="PARENT2.VCF",
+    )
+    assert bom_response.status_code == 200
+    assert len(bom_response.json()["risks"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# 3. Error mapping and temporary file cleanup
+# ---------------------------------------------------------------------------
+
+
+def test_router_unexpected_exception_is_generic_500(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.delenv("GENEGUARD_REFERENCE_INDEX", raising=False)
+    monkeypatch.delenv("GENEGUARD_ALLOW_LIVE_CLINVAR", raising=False)
+
+    def explode(*args, **kwargs):
+        raise RuntimeError("secret-exception-text path=C:\\secret")
+
+    monkeypatch.setattr(
+        router_module,
+        "assess_offspring_risk_from_vcfs",
+        explode,
+    )
+    with caplog.at_level(
+        logging.ERROR,
+        logger="app.modules.consanguinity.router",
+    ):
+        response = _post(
+            api_client,
+            _vcf_text([]),
+            _vcf_text([]),
+        )
+    assert response.status_code == 500
+    assert response.json() == {
+        "detail": "Assessment failed due to an internal error."
+    }
+    assert "secret-exception-text" not in response.text
+    assert "C:\\secret" not in response.text
+    assert "RuntimeError" in caplog.text
+
+
+def test_router_non_validation_value_error_is_generic_500(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GENEGUARD_REFERENCE_INDEX", raising=False)
+    monkeypatch.delenv("GENEGUARD_ALLOW_LIVE_CLINVAR", raising=False)
+
+    def explode(*args, **kwargs):
+        raise ValueError("internal secret value")
+
+    monkeypatch.setattr(
+        router_module,
+        "assess_offspring_risk_from_vcfs",
+        explode,
+    )
+    response = _post(
+        api_client,
+        _vcf_text([]),
+        _vcf_text([]),
+    )
+    assert response.status_code == 500
+    assert response.json() == {
+        "detail": "Assessment failed due to an internal error."
+    }
+    assert "internal secret value" not in response.text
+
+
+def test_router_own_validation_value_error_maps_422(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GENEGUARD_REFERENCE_INDEX", raising=False)
+    monkeypatch.delenv("GENEGUARD_ALLOW_LIVE_CLINVAR", raising=False)
+
+    def explode(*args, **kwargs):
+        raise ValueError("penetrance must be between 0 and 1; got 2.0")
+
+    monkeypatch.setattr(
+        router_module,
+        "assess_offspring_risk_from_vcfs",
+        explode,
+    )
+    response = _post(
+        api_client,
+        _vcf_text([]),
+        _vcf_text([]),
+    )
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": "penetrance must be between 0 and 1; got 2.0"
+    }
+
+
+def test_router_temp_files_removed_after_success_and_failures(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_provider_cls,
+    tmp_path: Path,
+) -> None:
+    _configure_live_provider(
+        monkeypatch,
+        fake_provider_cls,
+        {CFTR: _annotation()},
+    )
+    _redirect_temp_files(monkeypatch, tmp_path)
+    vcf = _vcf_text([_variant_line()])
+
+    success = _post(api_client, vcf, vcf)
+    assert success.status_code == 200
+    assert list(tmp_path.iterdir()) == []
+
+    malformed = _post(
+        api_client,
+        vcf,
+        "##fileformat=VCFv4.2\n",
+    )
+    assert malformed.status_code == 422
+    assert list(tmp_path.iterdir()) == []
+
+    wrong_extension = _post(
+        api_client,
+        vcf,
+        vcf,
+        p2_name="parent2.txt",
+    )
+    assert wrong_extension.status_code == 422
+    assert list(tmp_path.iterdir()) == []
+
+    monkeypatch.setenv("GENEGUARD_MAX_VCF_MB", "0.001")
+    oversize = _vcf_text(
+        [],
+        extra_header=("##padding=" + "A" * 4096,),
+    )
+    too_large = _post(api_client, vcf, oversize)
+    assert too_large.status_code == 413
+    assert list(tmp_path.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# 4. Parse option fields (sample, filters)
+# ---------------------------------------------------------------------------
+
+
+def test_router_sample_selection_and_missing_sample(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_provider_cls,
+) -> None:
+    _configure_live_provider(
+        monkeypatch,
+        fake_provider_cls,
+        {CFTR: _annotation()},
+    )
+    two_sample_vcf = _vcf_text(
+        [
+            _variant_line(
+                samples=("0/0", "0/1"),
+            )
+        ],
+        samples=("S1", "S2"),
+    )
+    p2 = _vcf_text([_variant_line()])
+
+    selected = _post(
+        api_client,
+        two_sample_vcf,
+        p2,
+        data={"parent1_sample": "S2"},
+    )
+    assert selected.status_code == 200
+    payload = selected.json()
+    assert payload["parsing_summaries"][0]["sample_name"] == "S2"
+    assert payload["parsing_summaries"][0]["variants_returned"] == 1
+    assert payload["annotation_summaries"][0]["annotated"] == 1
+    assert len(payload["risks"]) == 1
+
+    reference_sample = _post(
+        api_client,
+        two_sample_vcf,
+        p2,
+        data={"parent1_sample": "S1"},
+    )
+    assert reference_sample.status_code == 200
+    ref_payload = reference_sample.json()
+    assert ref_payload["parsing_summaries"][0]["sample_name"] == "S1"
+    assert ref_payload["parsing_summaries"][0]["variants_returned"] == 0
+    assert ref_payload["annotation_summaries"][0]["annotated"] == 0
+
+    missing_sample = _post(
+        api_client,
+        two_sample_vcf,
+        p2,
+        data={"parent1_sample": "NOT_THERE"},
+    )
+    assert missing_sample.status_code == 422
+    body = missing_sample.json()
+    assert body["parent"] == "parent1"
+    assert "NOT_THERE" in body["detail"]
+
+
+def test_router_depth_filter_quality_filter_and_require_pass(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_provider_cls,
+) -> None:
+    _configure_live_provider(
+        monkeypatch,
+        fake_provider_cls,
+        {CFTR: _annotation()},
+    )
+    p2 = _vcf_text([])
+
+    depth_vcf = _vcf_text(
+        [
+            _variant_line(
+                fmt="GT:DP",
+                samples=("0/1:5",),
+            )
+        ]
+    )
+    filtered_depth = _post(
+        api_client,
+        depth_vcf,
+        p2,
+        data={"min_depth": "10"},
+    )
+    assert filtered_depth.status_code == 200
+    depth_payload = filtered_depth.json()
+    assert depth_payload["parsing_summaries"][0]["skipped_counts"][
+        "low_depth"
+    ] == 1
+    assert depth_payload["annotation_summaries"][0]["annotated"] == 0
+
+    allowed_depth = _post(
+        api_client,
+        depth_vcf,
+        p2,
+        data={"min_depth": "3"},
+    )
+    assert allowed_depth.status_code == 200
+    assert allowed_depth.json()["annotation_summaries"][0][
+        "annotated"
+    ] == 1
+
+    quality_vcf = _vcf_text(
+        [
+            _variant_line(
+                fmt="GT:GQ",
+                samples=("0/1:10",),
+            )
+        ]
+    )
+    filtered_quality = _post(
+        api_client,
+        quality_vcf,
+        p2,
+        data={"min_genotype_quality": "20"},
+    )
+    assert filtered_quality.status_code == 200
+    assert filtered_quality.json()["parsing_summaries"][0][
+        "skipped_counts"
+    ]["low_genotype_quality"] == 1
+    assert filtered_quality.json()["annotation_summaries"][0][
+        "annotated"
+    ] == 0
+
+    failed_filter_vcf = _vcf_text(
+        [_variant_line(flt="q10")]
+    )
+    rejected_filter = _post(api_client, failed_filter_vcf, p2)
+    assert rejected_filter.status_code == 200
+    assert rejected_filter.json()["parsing_summaries"][0][
+        "skipped_counts"
+    ]["filter_failed"] == 1
+    assert rejected_filter.json()["annotation_summaries"][0][
+        "annotated"
+    ] == 0
+
+    allowed_filter = _post(
+        api_client,
+        failed_filter_vcf,
+        p2,
+        data={"require_pass": "false"},
+    )
+    assert allowed_filter.status_code == 200
+    assert allowed_filter.json()["annotation_summaries"][0][
+        "annotated"
+    ] == 1
+
+
+# ---------------------------------------------------------------------------
+# 5. Annotation status endpoint
+# ---------------------------------------------------------------------------
+
+
+def test_annotation_status_no_source(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GENEGUARD_REFERENCE_INDEX", raising=False)
+    monkeypatch.delenv("GENEGUARD_ALLOW_LIVE_CLINVAR", raising=False)
+    monkeypatch.delenv("GENEGUARD_DEFAULT_ASSEMBLY", raising=False)
+    monkeypatch.delenv("GENEGUARD_MAX_VCF_MB", raising=False)
+
+    response = api_client.get("/consanguinity/annotation-status")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["configured"] is False
+    assert payload["source"] == "none"
+    assert payload["index_file_name"] is None
+    assert payload["indexed_at"] is None
+    assert payload["row_counts"] == {}
+    assert payload["source_file_names"] == []
+    assert payload["error"] is None
+    assert payload["default_assembly"] == "GRCh38"
+    assert payload["live_clinvar_enabled"] is False
+    assert payload["max_vcf_mb"] == pytest.approx(50.0)
+
+    monkeypatch.setenv("GENEGUARD_DEFAULT_ASSEMBLY", "GRCh37")
+    configured_assembly = api_client.get(
+        "/consanguinity/annotation-status"
+    )
+    assert configured_assembly.json()["default_assembly"] == "GRCh37"
+
+
+def test_annotation_status_live_clinvar(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GENEGUARD_REFERENCE_INDEX", raising=False)
+    monkeypatch.setenv("GENEGUARD_ALLOW_LIVE_CLINVAR", "1")
+    response = api_client.get("/consanguinity/annotation-status")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["configured"] is True
+    assert payload["source"] == "live_clinvar"
+    assert payload["live_clinvar_enabled"] is True
+    assert payload["index_file_name"] is None
+    assert payload["error"] is None
+
+
+def test_annotation_status_offline_index_metadata(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    index = build_synthetic_index(
+        tmp_path,
+        [clinvar_row()],
+        gene_disorders=[
+            {
+                "orpha_code": "558",
+                "associations": [
+                    {
+                        "type": (
+                            "Disease-causing germline mutation(s) in"
+                        ),
+                        "symbols": ["CFTR"],
+                    }
+                ],
+            }
+        ],
+        inheritance_disorders=[
+            {
+                "orpha_code": "558",
+                "inheritance": ["Autosomal recessive"],
+            }
+        ],
+        index_name="status_tiny_index.sqlite",
+    )
+    monkeypatch.setenv(
+        "GENEGUARD_REFERENCE_INDEX",
+        str(index.index_path),
+    )
+    monkeypatch.delenv("GENEGUARD_ALLOW_LIVE_CLINVAR", raising=False)
+    monkeypatch.delenv("GENEGUARD_MAX_VCF_MB", raising=False)
+
+    response = api_client.get("/consanguinity/annotation-status")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["configured"] is True
+    assert payload["source"] == "offline_index"
+    assert payload["index_file_name"] == (
+        "status_tiny_index.sqlite"
+    )
+    assert payload["indexed_at"]
+    assert payload["row_counts"] == {
+        "clinvar_rows_total": 1,
+        "clinvar_rows_indexed": 1,
+        "clinvar_rows_skipped": 0,
+        "orphanet_gene_associations_indexed": 1,
+        "orphanet_gene_associations_ignored": 0,
+        "orphanet_inheritance_rows": 1,
+    }
+    assert payload["source_file_names"] == [
+        "synthetic_product6_genes.xml",
+        "synthetic_product9_inheritance.xml",
+        "synthetic_variant_summary.tsv",
+    ]
+    assert payload["error"] is None
+    assert payload["live_clinvar_enabled"] is False
+    assert str(tmp_path) not in response.text
+    assert str(index.index_path) not in response.text
+
+
+def test_annotation_status_corrupted_and_missing_index(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    corrupted = tmp_path / "corrupt_status_index.sqlite"
+    corrupted.write_bytes(b"this is not a sqlite database")
+    monkeypatch.setenv(
+        "GENEGUARD_REFERENCE_INDEX",
+        str(corrupted),
+    )
+    monkeypatch.delenv("GENEGUARD_ALLOW_LIVE_CLINVAR", raising=False)
+
+    response = api_client.get("/consanguinity/annotation-status")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["configured"] is True
+    assert payload["source"] == "offline_index"
+    assert payload["index_file_name"] == "corrupt_status_index.sqlite"
+    assert isinstance(payload["error"], str)
+    assert payload["error"]
+    assert payload["row_counts"] == {}
+    assert payload["indexed_at"] is None
+    assert str(tmp_path) not in response.text
+    assert str(corrupted) not in response.text
+
+    missing = tmp_path / "missing_status_index.sqlite"
+    monkeypatch.setenv(
+        "GENEGUARD_REFERENCE_INDEX",
+        str(missing),
+    )
+    missing_response = api_client.get(
+        "/consanguinity/annotation-status"
+    )
+    assert missing_response.status_code == 200
+    missing_payload = missing_response.json()
+    assert missing_payload["configured"] is True
+    assert missing_payload["source"] == "offline_index"
+    assert missing_payload["index_file_name"] == (
+        "missing_status_index.sqlite"
+    )
+    assert missing_payload["error"]
+    assert str(tmp_path) not in missing_response.text
+
+
+# ---------------------------------------------------------------------------
+# 6. Determinism and independent sequential requests
+# ---------------------------------------------------------------------------
+
+
+def test_router_deterministic_and_independent_sequential_requests(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_provider_cls,
+) -> None:
+    _configure_live_provider(
+        monkeypatch,
+        fake_provider_cls,
+        {CFTR: _annotation()},
+    )
+    shared = _post(
+        api_client,
+        _vcf_text([_variant_line()]),
+        _vcf_text([_variant_line()]),
+    )
+    first = shared.json()
+    shared_again = _post(
+        api_client,
+        _vcf_text([_variant_line()]),
+        _vcf_text([_variant_line()]),
+    )
+    assert shared_again.status_code == 200
+    assert shared_again.json() == first
+
+    parent_only_unconfirmed = _post(
+        api_client,
+        _vcf_text([_variant_line()]),
+        _vcf_text([]),
+    )
+    assert parent_only_unconfirmed.status_code == 200
+    unconfirmed_payload = parent_only_unconfirmed.json()
+    assert unconfirmed_payload["risks"] == []
+    assert unconfirmed_payload["findings"][0][
+        "eligibility"
+    ] == "not_calculable"
+    assert len(first["risks"]) == 1

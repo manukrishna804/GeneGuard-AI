@@ -1,8 +1,11 @@
 from __future__ import annotations
 
-import json
+import logging
 import os
+import re
 import tempfile
+from contextlib import suppress
+from typing import Any
 
 from fastapi import (
     APIRouter,
@@ -11,152 +14,354 @@ from fastapi import (
     HTTPException,
     UploadFile,
 )
+from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
+from .reference_index import read_index_info
+from .request_parsing import (
+    MAX_VCF_CHUNK_SIZE,
+    RequestFieldError,
+    parse_assessment_form,
+    read_max_vcf_mb,
+    upload_suffix_for_filename,
+)
 from .schemas import (
+    AnnotationStatusResponse,
     ConsanguinityInfo,
-    ConsanguinityType,
-    FamilyHistoryEntry,
+    OffspringRiskAssessmentResponse,
 )
 from .service import assess_offspring_risk_from_vcfs
+from .vcf_parser import VcfParseError, VcfParseOptions
 
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/consanguinity",
     tags=["consanguinity"],
 )
 
+_GENERIC_ERROR_DETAIL = "Assessment failed due to an internal error."
 
-@router.post("/assess-vcf")
+
+def _error_response(
+    status_code: int,
+    detail: str,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={"detail": detail},
+    )
+
+
+def _remove_file(path: str | None) -> None:
+    if not path:
+        return
+    with suppress(OSError):
+        if os.path.exists(path):
+            os.remove(path)
+
+
+def _basename_only(path_value: str) -> str | None:
+    parts = [
+        part
+        for part in re.split(r"[\\/]", path_value.strip())
+        if part
+    ]
+    return parts[-1] if parts else None
+
+
+def _is_own_service_validation_error(exc: ValueError) -> bool:
+    message = str(exc)
+    return message.startswith("penetrance must be")
+
+
+async def _stream_upload_to_tempfile(
+    upload: UploadFile,
+    field_name: str,
+    *,
+    max_bytes: int,
+    max_vcf_mb: float,
+    temp_paths: list[str],
+) -> str:
+    suffix = upload_suffix_for_filename(upload.filename, field_name)
+    temp_file = tempfile.NamedTemporaryFile(
+        mode="wb",
+        suffix=suffix,
+        delete=False,
+    )
+    temp_path = temp_file.name
+    temp_paths.append(temp_path)
+
+    total_bytes = 0
+    with temp_file as handle:
+        while True:
+            remaining = max_bytes - total_bytes
+            read_size = max(
+                1,
+                min(MAX_VCF_CHUNK_SIZE, remaining + 1),
+            )
+            chunk = await upload.read(read_size)
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            if total_bytes > max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=(
+                        f"{field_name} exceeds the maximum upload size "
+                        f"of {max_vcf_mb:g} MB."
+                    ),
+                )
+            handle.write(chunk)
+
+    if total_bytes == 0:
+        raise RequestFieldError(
+            field_name,
+            f"{field_name} upload is empty.",
+        )
+
+    logger.info(
+        "Upload received: field=%s bytes=%d",
+        field_name,
+        total_bytes,
+    )
+    return temp_path
+
+
+def _build_annotation_status() -> AnnotationStatusResponse:
+    reference_index_path = os.environ.get(
+        "GENEGUARD_REFERENCE_INDEX",
+        "",
+    ).strip()
+    live_clinvar_enabled = (
+        os.environ.get("GENEGUARD_ALLOW_LIVE_CLINVAR", "").strip()
+        == "1"
+    )
+    default_assembly = (
+        os.environ.get("GENEGUARD_DEFAULT_ASSEMBLY", "").strip()
+        or "GRCh38"
+    )
+    max_vcf_mb = read_max_vcf_mb(logger=logger)
+
+    if reference_index_path:
+        index_file_name = _basename_only(reference_index_path)
+        indexed_at: str | None = None
+        row_counts: dict[str, int] = {}
+        source_file_names: list[str] = []
+        error: str | None = None
+        try:
+            info = read_index_info(reference_index_path)
+        except FileNotFoundError:
+            error = "Reference index file was not found."
+        except ValueError:
+            error = "Reference index is invalid or unreadable."
+        except Exception:
+            logger.warning(
+                "Reference index metadata could not be read."
+            )
+            error = "Reference index metadata could not be read."
+        else:
+            indexed_at = info.indexed_at or None
+            row_counts = {
+                "clinvar_rows_total": info.clinvar_rows_total,
+                "clinvar_rows_indexed": info.clinvar_rows_indexed,
+                "clinvar_rows_skipped": info.clinvar_rows_skipped,
+                "orphanet_gene_associations_indexed": (
+                    info.orphanet_gene_associations_indexed
+                ),
+                "orphanet_gene_associations_ignored": (
+                    info.orphanet_gene_associations_ignored
+                ),
+                "orphanet_inheritance_rows": (
+                    info.orphanet_inheritance_rows
+                ),
+            }
+            source_file_names = sorted(
+                str(details["name"])
+                for details in info.source_files.values()
+                if isinstance(details, dict) and details.get("name")
+            )
+        return AnnotationStatusResponse(
+            configured=True,
+            source="offline_index",
+            index_file_name=index_file_name,
+            indexed_at=indexed_at,
+            row_counts=row_counts,
+            source_file_names=source_file_names,
+            error=error,
+            default_assembly=default_assembly,
+            live_clinvar_enabled=live_clinvar_enabled,
+            max_vcf_mb=max_vcf_mb,
+        )
+
+    if live_clinvar_enabled:
+        return AnnotationStatusResponse(
+            configured=True,
+            source="live_clinvar",
+            default_assembly=default_assembly,
+            live_clinvar_enabled=True,
+            max_vcf_mb=max_vcf_mb,
+        )
+
+    return AnnotationStatusResponse(
+        configured=False,
+        source="none",
+        default_assembly=default_assembly,
+        live_clinvar_enabled=False,
+        max_vcf_mb=max_vcf_mb,
+    )
+
+
+@router.post("/assess-vcf", response_model=None)
 async def assess_vcf(
     parent1_vcf: UploadFile = File(...),
     parent2_vcf: UploadFile = File(...),
-    relationship: ConsanguinityType = Form(
-        ConsanguinityType.UNKNOWN
-    ),
+    relationship: str = Form("unknown"),
     family_history: str = Form("[]"),
-):
+    parent1_sex: str | None = Form(None),
+    parent2_sex: str | None = Form(None),
+    parent1_tested_negative_genes: str | None = Form(None),
+    parent2_tested_negative_genes: str | None = Form(None),
+    penetrance: str | None = Form(None),
+    parent1_sample: str | None = Form(None),
+    parent2_sample: str | None = Form(None),
+    require_pass: str | None = Form(None),
+    min_depth: str | None = Form(None),
+    min_genotype_quality: str | None = Form(None),
+) -> OffspringRiskAssessmentResponse | JSONResponse:
     """
-    Assess offspring genetic risk using two parental VCF files,
-    consanguinity information, and optional family history.
+    Assess offspring genetic risk using two uploaded parental VCF files.
+
+    The original four-field request (parent1_vcf, parent2_vcf, relationship,
+    family_history) remains supported. Optional fields add parental sex,
+    explicit tested-negative gene assertions, penetrance, sample selection,
+    and VCF parse filters.
     """
 
-    parent1_temp_path = None
-    parent2_temp_path = None
-
+    temp_paths: list[str] = []
     try:
-        # -----------------------------------------------------
-        # 1. Read uploaded VCF files
-        # -----------------------------------------------------
+        try:
+            form = parse_assessment_form(
+                relationship=relationship,
+                family_history=family_history,
+                parent1_sex=parent1_sex,
+                parent2_sex=parent2_sex,
+                parent1_tested_negative_genes=(
+                    parent1_tested_negative_genes
+                ),
+                parent2_tested_negative_genes=(
+                    parent2_tested_negative_genes
+                ),
+                penetrance=penetrance,
+                parent1_sample=parent1_sample,
+                parent2_sample=parent2_sample,
+                require_pass=require_pass,
+                min_depth=min_depth,
+                min_genotype_quality=min_genotype_quality,
+            )
+            max_vcf_mb = read_max_vcf_mb(logger=logger)
+            max_vcf_bytes = int(max_vcf_mb * 1024 * 1024)
+            parent1_temp_path = await _stream_upload_to_tempfile(
+                parent1_vcf,
+                "parent1_vcf",
+                max_bytes=max_vcf_bytes,
+                max_vcf_mb=max_vcf_mb,
+                temp_paths=temp_paths,
+            )
+            parent2_temp_path = await _stream_upload_to_tempfile(
+                parent2_vcf,
+                "parent2_vcf",
+                max_bytes=max_vcf_bytes,
+                max_vcf_mb=max_vcf_mb,
+                temp_paths=temp_paths,
+            )
+        except RequestFieldError as exc:
+            return _error_response(422, str(exc))
+        except HTTPException as exc:
+            return _error_response(
+                exc.status_code,
+                str(exc.detail),
+            )
 
-        parent1_content = await parent1_vcf.read()
-        parent2_content = await parent2_vcf.read()
-
-        # -----------------------------------------------------
-        # 2. Store VCFs temporarily
-        # -----------------------------------------------------
-
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            suffix=".vcf",
-            delete=False,
-        ) as temp1:
-
-            temp1.write(parent1_content)
-            parent1_temp_path = temp1.name
-
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            suffix=".vcf",
-            delete=False,
-        ) as temp2:
-
-            temp2.write(parent2_content)
-            parent2_temp_path = temp2.name
-
-        # -----------------------------------------------------
-        # 3. Build consanguinity information
-        # -----------------------------------------------------
-
-        consanguinity = ConsanguinityInfo(
-            relationship=relationship
+        parent1_options = VcfParseOptions(
+            sample=form.parent1_sample,
+            require_pass=form.require_pass,
+            min_depth=form.min_depth,
+            min_genotype_quality=form.min_genotype_quality,
         )
-
-        # -----------------------------------------------------
-        # 4. Parse family history JSON
-        # -----------------------------------------------------
+        parent2_options = VcfParseOptions(
+            sample=form.parent2_sample,
+            require_pass=form.require_pass,
+            min_depth=form.min_depth,
+            min_genotype_quality=form.min_genotype_quality,
+        )
+        consanguinity = ConsanguinityInfo(
+            relationship=form.relationship
+        )
 
         try:
-            family_history_data = json.loads(
-                family_history
-            )
-
-            if not isinstance(
-                family_history_data,
-                list,
-            ):
-                raise ValueError(
-                    "Family history must be a JSON list."
-                )
-
-            family_history_entries = [
-                FamilyHistoryEntry.model_validate(entry)
-                for entry in family_history_data
-            ]
-
-        except (json.JSONDecodeError, ValueError) as exc:
-
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "Invalid family_history JSON: "
-                    f"{str(exc)}"
+            result = await run_in_threadpool(
+                assess_offspring_risk_from_vcfs,
+                parent1_temp_path,
+                parent2_temp_path,
+                consanguinity,
+                form.family_history,
+                parent1_sex=form.parent1_sex,
+                parent2_sex=form.parent2_sex,
+                parent1_tested_negative_genes=(
+                    form.parent1_tested_negative_genes
                 ),
+                parent2_tested_negative_genes=(
+                    form.parent2_tested_negative_genes
+                ),
+                penetrance=form.penetrance,
+                parent1_parse_options=parent1_options,
+                parent2_parse_options=parent2_options,
             )
+        except VcfParseError as exc:
+            logger.info("Assessment rejected: VCF parse error")
+            content: dict[str, Any] = {"detail": str(exc)}
+            parent = getattr(exc, "parent", None)
+            if parent in {"parent1", "parent2"}:
+                content["parent"] = parent
+            return JSONResponse(status_code=422, content=content)
+        except ValueError as exc:
+            if _is_own_service_validation_error(exc):
+                return _error_response(422, str(exc))
+            raise
 
-        # -----------------------------------------------------
-        # 5. Run Module 4 assessment
-        # -----------------------------------------------------
-
-        result = assess_offspring_risk_from_vcfs(
-            parent1_temp_path,
-            parent2_temp_path,
-            consanguinity,
-            family_history_entries,
+        logger.info(
+            "Assessment completed: risks=%d findings=%d",
+            len(result.risks),
+            len(result.findings),
         )
-
         return result
 
-    except UnicodeDecodeError:
-
-        raise HTTPException(
-            status_code=400,
-            detail="VCF files must be valid UTF-8 text files.",
+    except RequestFieldError as exc:
+        return _error_response(422, str(exc))
+    except HTTPException as exc:
+        return _error_response(exc.status_code, str(exc.detail))
+    except Exception:
+        logger.exception(
+            "Unexpected error during assessment request"
         )
-
-    except HTTPException:
-
-        raise
-
-    except Exception as exc:
-
-        raise HTTPException(
-            status_code=500,
-            detail=(
-                "Failed to assess parental VCFs: "
-                f"{str(exc)}"
-            ),
-        )
-
+        return _error_response(500, _GENERIC_ERROR_DETAIL)
     finally:
+        for temp_path in temp_paths:
+            _remove_file(temp_path)
+        for upload in (parent1_vcf, parent2_vcf):
+            with suppress(Exception):
+                await upload.close()
 
-        if (
-            parent1_temp_path
-            and os.path.exists(parent1_temp_path)
-        ):
-            os.remove(parent1_temp_path)
 
-        if (
-            parent2_temp_path
-            and os.path.exists(parent2_temp_path)
-        ):
-            os.remove(parent2_temp_path)
+@router.get(
+    "/annotation-status",
+    response_model=AnnotationStatusResponse,
+)
+async def annotation_status() -> AnnotationStatusResponse:
+    """
+    Return read-only annotation source configuration and upload limits.
+    """
+
+    return _build_annotation_status()
