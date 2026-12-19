@@ -13,14 +13,37 @@ from .schemas import (
     ConsanguinityType,
     FamilyHistoryEntry,
     ParentSex,
+    PreviousChildHistory,
 )
 
 
 MAX_NEGATIVE_GENES = 500
 MAX_GENE_SYMBOL_LENGTH = 30
 MAX_FAMILY_HISTORY_BYTES = 100 * 1024
+MAX_PREVIOUS_CHILDREN_BYTES = 100 * 1024
+MAX_AFFECTED_RELATIVES = 200
+MAX_PREVIOUS_CHILDREN = 50
+MAX_FAMILY_HISTORY_TEXT_LENGTH = 200
 DEFAULT_MAX_VCF_MB = 50.0
 MAX_VCF_CHUNK_SIZE = 1024 * 1024
+
+_AFFECTED_RELATIVE_TEXT_FIELDS = (
+    "relationship",
+    "condition",
+    "known_variant",
+    "inheritance_pattern",
+    "notes",
+    "gene",
+    "variant",
+)
+
+_PREVIOUS_CHILD_TEXT_FIELDS = (
+    "condition",
+    "known_variant",
+    "notes",
+    "gene",
+    "variant",
+)
 
 _GENE_SYMBOL_PATTERN = re.compile(r"^[A-Z0-9._-]+$")
 _GENE_DELIMITER_PATTERN = re.compile(r"[,;\s]+")
@@ -44,6 +67,7 @@ class RequestFieldError(ValueError):
 class ParsedAssessmentForm:
     relationship: ConsanguinityType
     family_history: list[FamilyHistoryEntry]
+    previous_children: list[PreviousChildHistory]
     parent1_sex: ParentSex
     parent2_sex: ParentSex
     parent1_tested_negative_genes: list[str]
@@ -301,20 +325,40 @@ def parse_tested_negative_genes(
     return _parse_negative_gene_items(raw, field_name)
 
 
-def parse_family_history(
+def _validation_error_field(exc: ValidationError) -> str | None:
+    try:
+        errors = exc.errors()
+    except Exception:  # pragma: no cover - defensive for pydantic variants
+        return None
+    if not errors:
+        return None
+    location = errors[0].get("loc") or ()
+    for part in reversed(location):
+        if isinstance(part, str):
+            return part
+    return None
+
+
+def _parse_history_list(
     raw: str | None,
-) -> list[FamilyHistoryEntry]:
+    *,
+    field_name: str,
+    model_type: type[FamilyHistoryEntry] | type[PreviousChildHistory],
+    max_entries: int,
+    max_bytes: int,
+    max_text_fields: tuple[str, ...],
+) -> list[Any]:
     if raw is None:
         return []
     if not isinstance(raw, str):
         raise RequestFieldError(
-            "family_history",
-            "family_history must be a JSON list.",
+            field_name,
+            f"{field_name} must be a JSON list.",
         )
-    if len(raw.encode("utf-8")) > MAX_FAMILY_HISTORY_BYTES:
+    if len(raw.encode("utf-8")) > max_bytes:
         raise RequestFieldError(
-            "family_history",
-            "family_history must not exceed 100 KB.",
+            field_name,
+            f"{field_name} must not exceed 100 KB.",
         )
     if not raw.strip():
         return []
@@ -322,35 +366,86 @@ def parse_family_history(
         parsed = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise RequestFieldError(
-            "family_history",
-            "family_history must be valid JSON.",
+            field_name,
+            f"{field_name} must be valid JSON.",
         ) from exc
     if not isinstance(parsed, list):
         raise RequestFieldError(
-            "family_history",
-            "family_history must be a JSON list.",
+            field_name,
+            f"{field_name} must be a JSON list.",
         )
-    entries: list[FamilyHistoryEntry] = []
-    for item in parsed:
+    if len(parsed) > max_entries:
+        raise RequestFieldError(
+            field_name,
+            f"{field_name} supports at most {max_entries} entries.",
+        )
+    entries: list[Any] = []
+    for index, item in enumerate(parsed):
         if not isinstance(item, dict):
             raise RequestFieldError(
-                "family_history",
-                "family_history contains an invalid entry.",
+                field_name,
+                f"{field_name} contains an invalid entry.",
             )
         try:
-            entries.append(FamilyHistoryEntry.model_validate(item))
+            entry = model_type.model_validate(item)
         except ValidationError as exc:
+            invalid_field = _validation_error_field(exc)
+            suffix = (
+                f" invalid {invalid_field} value"
+                if invalid_field
+                else " invalid entry"
+            )
             raise RequestFieldError(
-                "family_history",
-                "family_history contains an invalid entry.",
+                field_name,
+                f"{field_name} entry {index} contains an{suffix}.",
             ) from exc
+        for text_field in max_text_fields:
+            value = getattr(entry, text_field, None)
+            if (
+                isinstance(value, str)
+                and len(value) > MAX_FAMILY_HISTORY_TEXT_LENGTH
+            ):
+                raise RequestFieldError(
+                    field_name,
+                    f"{field_name} entry {index} field {text_field} must "
+                    f"not exceed {MAX_FAMILY_HISTORY_TEXT_LENGTH} "
+                    "characters.",
+                )
+        entries.append(entry)
     return entries
+
+
+def parse_family_history(
+    raw: str | None,
+) -> list[FamilyHistoryEntry]:
+    return _parse_history_list(
+        raw,
+        field_name="family_history",
+        model_type=FamilyHistoryEntry,
+        max_entries=MAX_AFFECTED_RELATIVES,
+        max_bytes=MAX_FAMILY_HISTORY_BYTES,
+        max_text_fields=_AFFECTED_RELATIVE_TEXT_FIELDS,
+    )
+
+
+def parse_previous_children(
+    raw: str | None,
+) -> list[PreviousChildHistory]:
+    return _parse_history_list(
+        raw,
+        field_name="previous_children",
+        model_type=PreviousChildHistory,
+        max_entries=MAX_PREVIOUS_CHILDREN,
+        max_bytes=MAX_PREVIOUS_CHILDREN_BYTES,
+        max_text_fields=_PREVIOUS_CHILD_TEXT_FIELDS,
+    )
 
 
 def parse_assessment_form(
     *,
     relationship: str | None = None,
     family_history: str | None = "[]",
+    previous_children: str | None = "[]",
     parent1_sex: str | None = None,
     parent2_sex: str | None = None,
     parent1_tested_negative_genes: str | None = None,
@@ -365,6 +460,7 @@ def parse_assessment_form(
     return ParsedAssessmentForm(
         relationship=parse_consanguinity_relationship(relationship),
         family_history=parse_family_history(family_history),
+        previous_children=parse_previous_children(previous_children),
         parent1_sex=parse_parent_sex(parent1_sex, "parent1_sex"),
         parent2_sex=parse_parent_sex(parent2_sex, "parent2_sex"),
         parent1_tested_negative_genes=parse_tested_negative_genes(

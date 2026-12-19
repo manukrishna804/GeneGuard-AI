@@ -7,8 +7,10 @@ import pytest
 
 from app.modules.consanguinity.request_parsing import (
     DEFAULT_MAX_VCF_MB,
+    MAX_AFFECTED_RELATIVES,
     MAX_FAMILY_HISTORY_BYTES,
     MAX_NEGATIVE_GENES,
+    MAX_PREVIOUS_CHILDREN,
     RequestFieldError,
     parse_assessment_form,
     parse_consanguinity_relationship,
@@ -18,13 +20,18 @@ from app.modules.consanguinity.request_parsing import (
     parse_optional_sample,
     parse_parent_sex,
     parse_penetrance,
+    parse_previous_children,
     parse_tested_negative_genes,
     read_max_vcf_mb,
     upload_suffix_for_filename,
 )
 from app.modules.consanguinity.schemas import (
     ConsanguinityType,
+    FamilyOfParent,
+    FamilySide,
     ParentSex,
+    PreviousChildOutcome,
+    PreviousChildStatus,
 )
 
 
@@ -310,6 +317,145 @@ def test_parse_family_history_oversize_rejected() -> None:
     assert "100 KB" in str(error.value)
 
 
+def test_parse_family_history_extended_fields_and_normalized_enums() -> None:
+    entries = parse_family_history(
+        json.dumps(
+            [
+                {
+                    "relationship": "maternal_grandparent",
+                    "health_status": "affected",
+                    "condition": "Cystic fibrosis",
+                    "gene": "cftr",
+                    "variant": "c.1521_1523del",
+                    "genetically_confirmed": True,
+                    "side": "maternal",
+                    "of_parent": "parent1",
+                    "notes": "Self-reported.",
+                }
+            ]
+        )
+    )
+    entry = entries[0]
+    assert entry.side == FamilySide.MATERNAL
+    assert entry.of_parent == FamilyOfParent.PARENT1
+    assert entry.gene == "cftr"
+    assert entry.variant == "c.1521_1523del"
+    assert entry.genetically_confirmed is True
+
+
+@pytest.mark.parametrize(
+    ("item", "field_name"),
+    [
+        ({"relationship": "sibling", "side": "bogus"}, "side"),
+        ({"relationship": "sibling", "of_parent": "parent9"}, "of_parent"),
+        (
+            {"relationship": "sibling", "health_status": "bogus"},
+            "health_status",
+        ),
+    ],
+)
+def test_parse_family_history_invalid_enum_names_field(
+    item: dict,
+    field_name: str,
+) -> None:
+    with pytest.raises(RequestFieldError) as error:
+        parse_family_history(json.dumps([item]))
+    assert error.value.field == "family_history"
+    assert field_name in str(error.value)
+    assert "pydantic" not in str(error.value).lower()
+
+
+def test_parse_family_history_entry_cap_and_text_limit() -> None:
+    too_many = [
+        {"relationship": "sibling", "condition": f"Condition {index}"}
+        for index in range(MAX_AFFECTED_RELATIVES + 1)
+    ]
+    with pytest.raises(RequestFieldError) as error:
+        parse_family_history(json.dumps(too_many))
+    assert str(MAX_AFFECTED_RELATIVES) in str(error.value)
+
+    too_long = [
+        {"relationship": "sibling", "condition": "x" * 201},
+    ]
+    with pytest.raises(RequestFieldError) as error:
+        parse_family_history(json.dumps(too_long))
+    assert "condition" in str(error.value)
+    assert "200" in str(error.value)
+
+
+def test_parse_previous_children_valid_and_legacy_shape() -> None:
+    entries = parse_previous_children(
+        json.dumps(
+            [
+                {
+                    "status": "affected",
+                    "outcome": "stillbirth",
+                    "sex": "female",
+                    "condition": "Cystic fibrosis",
+                    "gene": "CFTR",
+                    "variant": "c.1521_1523del",
+                    "genetically_confirmed": False,
+                },
+                {
+                    "affected": True,
+                    "condition": "Cystic fibrosis",
+                },
+            ]
+        )
+    )
+    assert entries[0].status == PreviousChildStatus.AFFECTED
+    assert entries[0].outcome == PreviousChildOutcome.STILLBIRTH
+    assert entries[0].sex == ParentSex.FEMALE
+    assert entries[0].genetically_confirmed is False
+    assert entries[1].affected is True
+    assert entries[1].status == PreviousChildStatus.UNKNOWN
+
+
+def test_parse_previous_children_rejects_invalid_values_safely() -> None:
+    with pytest.raises(RequestFieldError) as error:
+        parse_previous_children('{"not": "a list"}')
+    assert error.value.field == "previous_children"
+    assert set(str(error.value)) != set()
+    assert "Traceback" not in str(error.value)
+
+    with pytest.raises(RequestFieldError) as error:
+        parse_previous_children(json.dumps([{"status": "deceased"}]))
+    assert "status" in str(error.value)
+
+    with pytest.raises(RequestFieldError) as error:
+        parse_previous_children(
+            json.dumps([{"status": "affected", "outcome": "lost"}])
+        )
+    assert "outcome" in str(error.value)
+
+    with pytest.raises(RequestFieldError) as error:
+        parse_previous_children(
+            json.dumps(
+                [{"status": "affected", "condition": "x" * 201}]
+            )
+        )
+    assert "condition" in str(error.value)
+    assert "200" in str(error.value)
+
+    with pytest.raises(RequestFieldError) as error:
+        parse_previous_children("{bad")
+    assert "previous_children" in str(error.value)
+
+    with pytest.raises(RequestFieldError) as error:
+        parse_previous_children("[" + " " * MAX_FAMILY_HISTORY_BYTES + "]")
+    assert "100 KB" in str(error.value)
+
+
+def test_parse_previous_children_entry_cap() -> None:
+    too_many = [
+        {"status": "unaffected", "condition": f"Condition {index}"}
+        for index in range(MAX_PREVIOUS_CHILDREN + 1)
+    ]
+    with pytest.raises(RequestFieldError) as error:
+        parse_previous_children(json.dumps(too_many))
+    assert str(MAX_PREVIOUS_CHILDREN) in str(error.value)
+
+
 def test_parse_assessment_form_defaults_and_overrides() -> None:
     defaults = parse_assessment_form()
     assert defaults.relationship == ConsanguinityType.UNKNOWN
@@ -330,6 +476,9 @@ def test_parse_assessment_form_defaults_and_overrides() -> None:
         family_history=json.dumps(
             [{"relationship": "sibling", "health_status": "unaffected"}]
         ),
+        previous_children=json.dumps(
+            [{"status": "unaffected", "condition": "Cystic fibrosis"}]
+        ),
         parent1_sex="female",
         parent2_sex="male",
         parent1_tested_negative_genes='["cftr"]',
@@ -343,6 +492,8 @@ def test_parse_assessment_form_defaults_and_overrides() -> None:
     )
     assert form.relationship == ConsanguinityType.FIRST_COUSIN
     assert len(form.family_history) == 1
+    assert len(form.previous_children) == 1
+    assert form.previous_children[0].condition == "Cystic fibrosis"
     assert form.parent1_sex == ParentSex.FEMALE
     assert form.parent2_sex == ParentSex.MALE
     assert form.parent1_tested_negative_genes == ["CFTR"]

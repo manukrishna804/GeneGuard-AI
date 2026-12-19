@@ -219,6 +219,7 @@ async def assess_vcf(
     parent2_vcf: UploadFile = File(...),
     relationship: str = Form("unknown"),
     family_history: str = Form("[]"),
+    previous_children: str = Form("[]"),
     parent1_sex: str | None = Form(None),
     parent2_sex: str | None = Form(None),
     parent1_tested_negative_genes: str | None = Form(None),
@@ -245,6 +246,7 @@ async def assess_vcf(
             form = parse_assessment_form(
                 relationship=relationship,
                 family_history=family_history,
+                previous_children=previous_children,
                 parent1_sex=parent1_sex,
                 parent2_sex=parent2_sex,
                 parent1_tested_negative_genes=(
@@ -307,6 +309,7 @@ async def assess_vcf(
                 parent2_temp_path,
                 consanguinity,
                 form.family_history,
+                previous_children=form.previous_children,
                 parent1_sex=form.parent1_sex,
                 parent2_sex=form.parent2_sex,
                 parent1_tested_negative_genes=(

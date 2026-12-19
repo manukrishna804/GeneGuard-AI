@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import List, Optional
 
 from .compound_heterozygous import find_same_gene_different_variants
+from .family_context import FamilyLinkResult, link_family_history
 from .genetics_engine import InheritanceMode
 from .inheritance import INHERITANCE_SOURCE_CONDITION_MAPPING
 from .intervention_engine import build_intervention_recommendations
@@ -23,6 +24,8 @@ from .schemas import (
     GeneticVariant,
     OffspringRiskAssessmentResponse,
     OffspringRiskResult,
+    PreviousChildHistory,
+    PreviousChildStatus,
     RiskFinding,
     VariantClassification,
     VariantRiskResult,
@@ -146,6 +149,13 @@ def _offspring_result_from_finding(
             for part in sentence_parts
         )
         explanation = f"{explanation} {suffix}"
+    if finding.family_history_supports is not None:
+        if finding.family_history_supports:
+            explanation = f"{explanation} Family history supports this finding."
+        else:
+            explanation = (
+                f"{explanation} Family history does not match this finding."
+            )
 
     return OffspringRiskResult(
         finding_id=finding.finding_id,
@@ -240,6 +250,7 @@ def build_assessment_response(
     comparison: ParentComparisonResult | None = None,
     parsing_summaries: List[VcfParseSummary] | None = None,
     annotation_summaries: List[AnnotationSummary] | None = None,
+    previous_children: List[PreviousChildHistory] | None = None,
     unclassified_variant_count: int | None = None,
     omitted_uncertain_findings: int = 0,
     extra_warnings: List[str] | None = None,
@@ -256,6 +267,19 @@ def build_assessment_response(
     """
 
     new_pipeline = findings is not None
+    previous_children_list = list(previous_children or [])
+    family_history_supplied = bool(family_history) or bool(
+        previous_children_list
+    )
+    link_result: FamilyLinkResult | None = None
+
+    if findings is not None and family_history_supplied:
+        link_result = link_family_history(
+            findings,
+            family_history,
+            previous_children_list,
+        )
+        findings = link_result.findings_updated
 
     limitations = [
         "Risk calculations are based on the available variant "
@@ -436,6 +460,7 @@ def build_assessment_response(
             if entry.known_variant:
                 summary += f" (known variant: {entry.known_variant})"
             family_history_context.append(summary)
+        family_history_context.sort()
 
     # ---------------------------------------------------------
     # Preconception intervention recommendations
@@ -526,9 +551,40 @@ def build_assessment_response(
     for warning in extra_list:
         add_warning(warning)
 
+    if link_result is not None:
+        for warning in link_result.warnings:
+            add_warning(warning)
+
     # ---------------------------------------------------------
     # Dynamic limitations
     # ---------------------------------------------------------
+
+    if family_history_supplied:
+        limitations.append(
+            "Family history is used as context only and does not "
+            "change calculated probabilities."
+        )
+        limitations.append(
+            "Pedigree-level analysis is not performed; family-history "
+            "entries are self-reported and are linked only by exact "
+            "normalized gene or condition matching."
+        )
+        if link_result is not None and link_result.unmatched:
+            limitations.append(
+                "Family history reports conditions with no matching "
+                "genetic finding; a missing or negative genetic finding "
+                "does not exclude a familial condition."
+            )
+        if any(
+            child.affected
+            or child.status == PreviousChildStatus.AFFECTED
+            for child in previous_children_list
+        ):
+            limitations.append(
+                "Obligate-carrier inference and Bayesian use of "
+                "previous affected children are not applied in this "
+                "version."
+            )
 
     limitations.append(
         "De novo variants, incomplete penetrance and variable "
@@ -690,6 +746,11 @@ def build_assessment_response(
         compound_heterozygous_candidates=compound_candidates,
         consanguinity_context=consanguinity_context,
         family_history_context=family_history_context,
+        unmatched_family_history=(
+            list(link_result.unmatched)
+            if link_result is not None
+            else []
+        ),
         limitations=limitations,
         findings=list(findings) if findings is not None else [],
         parsing_summaries=summaries,

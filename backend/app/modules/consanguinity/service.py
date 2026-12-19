@@ -16,6 +16,7 @@ from .schemas import (
     OffspringRiskAssessmentResponse,
     ParentGeneticProfile,
     ParentSex,
+    PreviousChildHistory,
     VariantClassification,
     VcfParseSummary,
 )
@@ -79,6 +80,7 @@ def assess_offspring_risk_from_vcfs(
     parent2_vcf: str,
     consanguinity: ConsanguinityInfo | None = None,
     family_history: list[FamilyHistoryEntry] | None = None,
+    previous_children: list[PreviousChildHistory] | None = None,
     *,
     provider: AnnotationProvider | None = None,
     parent1_sex: ParentSex = ParentSex.UNKNOWN,
@@ -394,6 +396,7 @@ def assess_offspring_risk_from_vcfs(
         comparison=comparison,
         parsing_summaries=parsing_summaries,
         annotation_summaries=annotation_summaries,
+        previous_children=previous_children,
         unclassified_variant_count=unclassified_variant_count,
         omitted_uncertain_findings=(
             findings.omitted_uncertain_findings

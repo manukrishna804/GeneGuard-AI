@@ -46,6 +46,58 @@ class HealthStatus(str, Enum):
     UNKNOWN = "unknown"
 
 
+class FamilyRelationship(str, Enum):
+    MOTHER = "mother"
+    FATHER = "father"
+    SIBLING = "sibling"
+    HALF_SIBLING = "half_sibling"
+    CHILD = "child"
+    MATERNAL_GRANDPARENT = "maternal_grandparent"
+    PATERNAL_GRANDPARENT = "paternal_grandparent"
+    MATERNAL_AUNT_UNCLE = "maternal_aunt_uncle"
+    PATERNAL_AUNT_UNCLE = "paternal_aunt_uncle"
+    COUSIN = "cousin"
+    OTHER = "other"
+
+
+class FamilySide(str, Enum):
+    MATERNAL = "maternal"
+    PATERNAL = "paternal"
+    UNSPECIFIED = "unspecified"
+
+
+class FamilyOfParent(str, Enum):
+    PARENT1 = "parent1"
+    PARENT2 = "parent2"
+    UNSPECIFIED = "unspecified"
+
+
+class PreviousChildStatus(str, Enum):
+    AFFECTED = "affected"
+    UNAFFECTED = "unaffected"
+    CARRIER = "carrier"
+    UNKNOWN = "unknown"
+
+
+class PreviousChildOutcome(str, Enum):
+    LIVE_BIRTH = "live_birth"
+    STILLBIRTH = "stillbirth"
+    MISCARRIAGE = "miscarriage"
+    TERMINATION = "termination"
+    UNKNOWN = "unknown"
+
+
+class FamilyContextSource(str, Enum):
+    AFFECTED_RELATIVE = "affected_relative"
+    PREVIOUS_CHILD = "previous_child"
+
+
+class FamilyContextMatchBasis(str, Enum):
+    GENE = "gene"
+    CONDITION = "condition"
+    GENE_AND_CONDITION = "gene_and_condition"
+
+
 class FindingType(str, Enum):
     SHARED_VARIANT = "shared_variant"
     PARENT_ONLY = "parent_only"
@@ -237,6 +289,16 @@ class FamilyHistoryEntry(BaseModel):
 
     notes: Optional[str] = None
 
+    side: FamilySide = FamilySide.UNSPECIFIED
+
+    of_parent: FamilyOfParent = FamilyOfParent.UNSPECIFIED
+
+    gene: Optional[str] = None
+
+    variant: Optional[str] = None
+
+    genetically_confirmed: Optional[bool] = None
+
 
 # ============================================================
 # CONSANGUINITY INFORMATION
@@ -276,6 +338,16 @@ class PreviousChildHistory(BaseModel):
     known_variant: Optional[str] = None
 
     notes: Optional[str] = None
+
+    status: PreviousChildStatus = PreviousChildStatus.UNKNOWN
+
+    outcome: PreviousChildOutcome = PreviousChildOutcome.UNKNOWN
+
+    sex: ParentSex = ParentSex.UNKNOWN
+
+    gene: Optional[str] = None
+
+    variant: Optional[str] = None
 
 
 # ============================================================
@@ -416,6 +488,31 @@ class FindingCalculation(BaseModel):
     )
 
 
+class FamilyContextItem(BaseModel):
+    """
+    One family-history entry linked to a genetic finding as context.
+
+    Descriptions are factual, non-numeric narrative text and never
+    encode a probability.
+    """
+
+    source: FamilyContextSource
+
+    description: str
+
+    gene: Optional[str] = None
+
+    condition: Optional[str] = None
+
+    relationship: Optional[str] = None
+
+    of_parent: FamilyOfParent = FamilyOfParent.UNSPECIFIED
+
+    genetically_confirmed: Optional[bool] = None
+
+    match_basis: Optional[FamilyContextMatchBasis] = None
+
+
 class RiskFinding(BaseModel):
     """
     A structured, evidence-aware finding produced by the
@@ -461,6 +558,12 @@ class RiskFinding(BaseModel):
     missing_evidence: List[str] = Field(
         default_factory=list
     )
+
+    family_context: List[FamilyContextItem] = Field(
+        default_factory=list
+    )
+
+    family_history_supports: Optional[bool] = None
 
 
 class VcfParseSummary(BaseModel):
@@ -617,6 +720,14 @@ class OffspringRiskAssessmentResponse(BaseModel):
         description=(
             "Structured summaries of reported "
             "family-history information"
+        ),
+    )
+
+    unmatched_family_history: List[FamilyContextItem] = Field(
+        default_factory=list,
+        description=(
+            "Family-history entries that could not be linked to any "
+            "genetic finding"
         ),
     )
 

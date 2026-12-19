@@ -17,11 +17,18 @@ from app.modules.consanguinity.schemas import (
     ConsanguinityInfo,
     ConsanguinityType,
     EligibilityReason,
+    FamilyContextSource,
     FamilyHistoryEntry,
+    FamilyOfParent,
+    FamilySide,
     FindingEligibility,
     FindingType,
     GeneticVariant,
+    HealthStatus,
     ParentSex,
+    PreviousChildHistory,
+    PreviousChildOutcome,
+    PreviousChildStatus,
     VariantClassification,
     VariantRiskResult,
 )
@@ -2155,3 +2162,370 @@ def test_service_offline_provider_setup_failure_is_non_fatal(
         "Annotation failed for one or more variants" in limitation
         for limitation in response.limitations
     )
+
+
+# ---------------------------------------------------------------------------
+# 19. Step 7: structured family history and previous children as context
+# ---------------------------------------------------------------------------
+
+
+def _shared_cftr_case(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+):
+    row = _row()
+    p1 = write_vcf(tmp_path / "step7_p1.vcf", [row])
+    p2 = write_vcf(tmp_path / "step7_p2.vcf", [row])
+    provider = fake_provider_cls({CFTR: _annotation()})
+    return p1, p2, provider
+
+
+def _assert_calculations_unchanged(
+    baseline,
+    with_history,
+) -> None:
+    assert with_history.shared_risk_count == baseline.shared_risk_count
+    assert len(with_history.risks) == len(baseline.risks)
+    for before, after in zip(baseline.risks, with_history.risks):
+        assert after.affected_probability == pytest.approx(
+            before.affected_probability
+        )
+        assert after.carrier_probability == pytest.approx(
+            before.carrier_probability
+        )
+        assert after.unaffected_probability == pytest.approx(
+            before.unaffected_probability
+        )
+    assert len(with_history.findings) == len(baseline.findings)
+    for before, after in zip(
+        baseline.findings,
+        with_history.findings,
+    ):
+        assert after.eligibility == before.eligibility
+        assert after.reason_code == before.reason_code
+        assert after.reason == before.reason
+        assert after.calculation == before.calculation
+
+
+def test_service_family_history_is_additive_context_only(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+) -> None:
+    p1, p2, provider = _shared_cftr_case(
+        tmp_path,
+        write_vcf,
+        fake_provider_cls,
+    )
+    baseline = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+    )
+    history = [
+        FamilyHistoryEntry(
+            relationship="sibling",
+            health_status=HealthStatus.AFFECTED,
+            condition="Cystic fibrosis",
+            known_variant="CFTR variant",
+            gene="CFTR",
+            variant="c.1521_1523del",
+            genetically_confirmed=True,
+            side=FamilySide.MATERNAL,
+            of_parent=FamilyOfParent.PARENT1,
+        )
+    ]
+
+    response = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+        family_history=history,
+    )
+
+    _assert_calculations_unchanged(baseline, response)
+    finding = response.findings[0]
+    assert finding.family_history_supports is True
+    assert len(finding.family_context) == 1
+    item = finding.family_context[0]
+    assert item.source == FamilyContextSource.AFFECTED_RELATIVE
+    assert "maternal-side sibling" in item.description
+    assert "parent1's family" in item.description
+    assert "Cystic fibrosis" in item.description
+    assert response.risks[0].explanation.endswith(
+        "Family history supports this finding."
+    )
+    assert response.family_history_context == [
+        "sibling: affected with Cystic fibrosis "
+        "(known variant: CFTR variant)"
+    ]
+    assert response.unmatched_family_history == []
+    assert any(
+        "consistent with recessive inheritance" in warning
+        for warning in response.warnings
+    )
+    assert any(
+        "context only and does not change calculated probabilities"
+        in limitation
+        for limitation in response.limitations
+    )
+    assert any(
+        "Pedigree-level analysis is not performed" in limitation
+        for limitation in response.limitations
+    )
+    assert not any(
+        "no matching genetic finding" in limitation
+        for limitation in response.limitations
+    )
+    serialized = response.model_dump(mode="json")
+    assert serialized["findings"][0]["family_history_supports"] is True
+    assert serialized["unmatched_family_history"] == []
+
+
+def test_service_previous_affected_child_context_without_probability_change(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+) -> None:
+    p1, p2, provider = _shared_cftr_case(
+        tmp_path,
+        write_vcf,
+        fake_provider_cls,
+    )
+    baseline = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+    )
+    children = [
+        PreviousChildHistory(
+            status=PreviousChildStatus.AFFECTED,
+            outcome=PreviousChildOutcome.LIVE_BIRTH,
+            sex=ParentSex.FEMALE,
+            condition="Cystic fibrosis",
+            gene="CFTR",
+            variant="c.1521_1523del",
+            genetically_confirmed=True,
+        ),
+        PreviousChildHistory(
+            status=PreviousChildStatus.UNAFFECTED,
+            outcome=PreviousChildOutcome.LIVE_BIRTH,
+            condition="Cystic fibrosis",
+            gene="CFTR",
+            genetically_confirmed=False,
+        ),
+        PreviousChildHistory(
+            status=PreviousChildStatus.CARRIER,
+            condition="Cystic fibrosis",
+            gene="CFTR",
+        ),
+    ]
+
+    response = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+        previous_children=children,
+    )
+
+    _assert_calculations_unchanged(baseline, response)
+    finding = response.findings[0]
+    assert finding.family_history_supports is True
+    assert len(finding.family_context) == 3
+    assert all(
+        item.source == FamilyContextSource.PREVIOUS_CHILD
+        for item in finding.family_context
+    )
+    affected = next(
+        item
+        for item in finding.family_context
+        if "A previous child (affected, live birth)" in item.description
+    )
+    assert "Obligate-carrier inference" in affected.description
+    assert "Bayesian use" in affected.description
+    unaffected = next(
+        item
+        for item in finding.family_context
+        if "A previous child (unaffected, live birth)" in item.description
+    )
+    assert "does not exclude carrier status" in unaffected.description
+    assert any(
+        "consistent with recessive inheritance" in warning
+        for warning in response.warnings
+    )
+    assert any(
+        "Obligate-carrier inference and Bayesian use" in limitation
+        for limitation in response.limitations
+    )
+    assert response.family_history_context == []
+    assert response.unmatched_family_history == []
+    assert response.risks[0].explanation.endswith(
+        "Family history supports this finding."
+    )
+
+
+def test_service_unmatched_family_history_without_any_finding(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+) -> None:
+    p1 = write_vcf(tmp_path / "empty_p1.vcf", [])
+    p2 = write_vcf(tmp_path / "empty_p2.vcf", [])
+    provider = fake_provider_cls({})
+    history = [
+        FamilyHistoryEntry(
+            relationship="sibling",
+            health_status=HealthStatus.AFFECTED,
+            condition="Familial hypercholesterolemia",
+            notes="Self-reported history.",
+        )
+    ]
+
+    response = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+        family_history=history,
+    )
+
+    assert response.status == "completed"
+    assert response.risks == []
+    assert response.findings == []
+    assert len(response.unmatched_family_history) == 1
+    unmatched = response.unmatched_family_history[0]
+    assert unmatched.match_basis is None
+    assert "Familial hypercholesterolemia" in unmatched.description
+    assert any(
+        "Familial hypercholesterolemia" in warning
+        and "no corresponding genetic finding" in warning
+        for warning in response.warnings
+    )
+    assert any(
+        "no matching genetic finding" in limitation
+        for limitation in response.limitations
+    )
+    assert any(
+        "context only and does not change calculated probabilities"
+        in limitation
+        for limitation in response.limitations
+    )
+
+
+def test_service_unmatched_family_history_sets_supports_false_for_finding(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+) -> None:
+    p1, p2, provider = _shared_cftr_case(
+        tmp_path,
+        write_vcf,
+        fake_provider_cls,
+    )
+    baseline = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+    )
+    history = [
+        FamilyHistoryEntry(
+            relationship="sibling",
+            health_status=HealthStatus.AFFECTED,
+            condition="Marfan syndrome",
+            gene="FBN1",
+        )
+    ]
+    response = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+        family_history=history,
+    )
+    _assert_calculations_unchanged(baseline, response)
+    finding = response.findings[0]
+    assert finding.family_context == []
+    assert finding.family_history_supports is False
+    assert response.risks[0].explanation.endswith(
+        "Family history does not match this finding."
+    )
+    assert len(response.unmatched_family_history) == 1
+    assert any(
+        "Marfan syndrome (gene FBN1) but no corresponding genetic finding"
+        in warning
+        for warning in response.warnings
+    )
+
+
+def test_service_no_family_history_adds_no_step7_context_or_warnings(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+) -> None:
+    p1, p2, provider = _shared_cftr_case(
+        tmp_path,
+        write_vcf,
+        fake_provider_cls,
+    )
+    response = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+    )
+    assert response.unmatched_family_history == []
+    assert response.family_history_context == []
+    for finding in response.findings:
+        assert finding.family_context == []
+        assert finding.family_history_supports is None
+    assert not any(
+        "Consistency note" in warning
+        or "Family history reports" in warning
+        for warning in response.warnings
+    )
+    assert not any(
+        "Family history is used as context only" in limitation
+        for limitation in response.limitations
+    )
+    assert not any(
+        "Pedigree-level analysis" in limitation
+        for limitation in response.limitations
+    )
+
+
+def test_service_family_history_condition_normalization_and_no_fuzzy_match(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+) -> None:
+    p1, p2, provider = _shared_cftr_case(
+        tmp_path,
+        write_vcf,
+        fake_provider_cls,
+    )
+    normalized = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+        family_history=[
+            FamilyHistoryEntry(
+                relationship="sibling",
+                condition="  CYSTIC   fibrosis ",
+            )
+        ],
+    )
+    assert normalized.findings[0].family_history_supports is True
+    assert len(normalized.findings[0].family_context) == 1
+
+    near_match = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+        family_history=[
+            FamilyHistoryEntry(
+                relationship="sibling",
+                condition="Cystic fibrosis related disorder",
+            )
+        ],
+    )
+    assert near_match.findings[0].family_history_supports is False
+    assert near_match.findings[0].family_context == []
+    assert len(near_match.unmatched_family_history) == 1

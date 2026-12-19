@@ -1087,3 +1087,429 @@ def test_router_deterministic_and_independent_sequential_requests(
         "eligibility"
     ] == "not_calculable"
     assert len(first["risks"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# 7. Step 7: structured family history and previous children via API
+# ---------------------------------------------------------------------------
+
+
+def test_router_legacy_family_history_payload_still_works(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_provider_cls,
+) -> None:
+    _configure_live_provider(
+        monkeypatch,
+        fake_provider_cls,
+        {CFTR: _annotation()},
+    )
+    legacy_history = [
+        {
+            "relationship": "sibling",
+            "sex": "female",
+            "health_status": "affected",
+            "condition": "Cystic fibrosis",
+            "known_variant": "CFTR variant",
+        }
+    ]
+    response = _post(
+        api_client,
+        _vcf_text([_variant_line()]),
+        _vcf_text([_variant_line()]),
+        data={"family_history": json.dumps(legacy_history)},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["family_history_context"] == [
+        "sibling: affected with Cystic fibrosis "
+        "(known variant: CFTR variant)"
+    ]
+    assert payload["unmatched_family_history"] == []
+    finding = payload["findings"][0]
+    assert finding["family_history_supports"] is True
+    assert len(finding["family_context"]) == 1
+    assert finding["family_context"][0]["source"] == "affected_relative"
+    assert finding["family_context"][0]["match_basis"] == "condition"
+    assert "sibling" in finding["family_context"][0]["description"]
+    assert payload["risks"][0]["explanation"].endswith(
+        "Family history supports this finding."
+    )
+    probabilities = (
+        payload["risks"][0]["affected_probability"],
+        payload["risks"][0]["carrier_probability"],
+        payload["risks"][0]["unaffected_probability"],
+    )
+    assert probabilities == pytest.approx((0.25, 0.5, 0.25))
+
+
+def test_router_extended_family_history_and_previous_children(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_provider_cls,
+) -> None:
+    _configure_live_provider(
+        monkeypatch,
+        fake_provider_cls,
+        {CFTR: _annotation()},
+    )
+    history = [
+        {
+            "relationship": "sibling",
+            "health_status": "affected",
+            "condition": "Cystic fibrosis",
+            "gene": "cftr",
+            "variant": "c.1521_1523del",
+            "genetically_confirmed": True,
+            "side": "maternal",
+            "of_parent": "parent1",
+            "notes": "Reported by family.",
+        }
+    ]
+    children = [
+        {
+            "status": "affected",
+            "outcome": "stillbirth",
+            "sex": "male",
+            "condition": "Cystic fibrosis",
+            "gene": "CFTR",
+            "variant": "c.1521_1523del",
+            "genetically_confirmed": False,
+        },
+        {
+            "status": "unaffected",
+            "outcome": "live_birth",
+            "condition": "Cystic fibrosis",
+            "gene": "CFTR",
+        },
+    ]
+    response = _post(
+        api_client,
+        _vcf_text([_variant_line()]),
+        _vcf_text([_variant_line()]),
+        data={
+            "family_history": json.dumps(history),
+            "previous_children": json.dumps(children),
+        },
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    finding = payload["findings"][0]
+    assert finding["family_history_supports"] is True
+    assert len(finding["family_context"]) == 3
+    sources = {
+        item["source"] for item in finding["family_context"]
+    }
+    assert sources == {"affected_relative", "previous_child"}
+    relative = next(
+        item
+        for item in finding["family_context"]
+        if item["source"] == "affected_relative"
+    )
+    assert relative["gene"] == "CFTR"
+    assert relative["of_parent"] == "parent1"
+    assert relative["match_basis"] == "gene_and_condition"
+    assert relative["genetically_confirmed"] is True
+    affected_child = next(
+        item
+        for item in finding["family_context"]
+        if item["source"] == "previous_child"
+        and "affected, stillbirth" in item["description"]
+    )
+    assert "Obligate-carrier inference" in affected_child["description"]
+    assert "Bayesian use" in affected_child["description"]
+    assert affected_child["genetically_confirmed"] is False
+    assert any(
+        "consistent with recessive inheritance" in warning
+        for warning in payload["warnings"]
+    )
+    assert payload["risks"][0]["affected_probability"] == pytest.approx(0.25)
+    assert payload["unmatched_family_history"] == []
+    assert json.dumps(payload)
+
+
+def test_router_family_history_unmatched_and_no_finding_completes(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_provider_cls,
+) -> None:
+    _configure_live_provider(
+        monkeypatch,
+        fake_provider_cls,
+        {CFTR: _annotation()},
+    )
+    unmatched_history = [
+        {
+            "relationship": "cousin",
+            "health_status": "affected",
+            "condition": "No matching condition",
+        }
+    ]
+    response = _post(
+        api_client,
+        _vcf_text([_variant_line()]),
+        _vcf_text([_variant_line()]),
+        data={"family_history": json.dumps(unmatched_history)},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["findings"][0]["family_history_supports"] is False
+    assert payload["findings"][0]["family_context"] == []
+    assert len(payload["unmatched_family_history"]) == 1
+    assert any(
+        "No matching condition" in warning
+        and "no corresponding genetic finding" in warning
+        for warning in payload["warnings"]
+    )
+    assert payload["risks"][0]["explanation"].endswith(
+        "Family history does not match this finding."
+    )
+    assert any(
+        "no matching genetic finding" in limitation
+        for limitation in payload["limitations"]
+    )
+
+    no_variants = _post(
+        api_client,
+        _vcf_text([]),
+        _vcf_text([]),
+        data={"family_history": json.dumps(unmatched_history)},
+    )
+    assert no_variants.status_code == 200
+    no_variants_payload = no_variants.json()
+    assert no_variants_payload["status"] == "completed"
+    assert no_variants_payload["risks"] == []
+    assert len(no_variants_payload["unmatched_family_history"]) == 1
+
+
+@pytest.mark.parametrize(
+    ("field", "entries", "expected_fragments"),
+    [
+        (
+            "family_history",
+            [
+                {
+                    "relationship": "sibling",
+                    "condition": "Cystic fibrosis",
+                    "side": "maternal_side",
+                }
+            ],
+            ("family_history", "side"),
+        ),
+        (
+            "family_history",
+            [
+                {
+                    "relationship": "sibling",
+                    "condition": "Cystic fibrosis",
+                    "of_parent": "parent3",
+                }
+            ],
+            ("family_history", "of_parent"),
+        ),
+        (
+            "family_history",
+            [
+                {
+                    "relationship": "sibling",
+                    "condition": "Cystic fibrosis",
+                    "health_status": "not-a-status",
+                }
+            ],
+            ("family_history", "health_status"),
+        ),
+        (
+            "previous_children",
+            [
+                {
+                    "status": "deceased",
+                    "condition": "Cystic fibrosis",
+                }
+            ],
+            ("previous_children", "status"),
+        ),
+        (
+            "previous_children",
+            [
+                {
+                    "status": "affected",
+                    "outcome": "unknown_outcome",
+                    "condition": "Cystic fibrosis",
+                }
+            ],
+            ("previous_children", "outcome"),
+        ),
+        (
+            "previous_children",
+            [
+                {
+                    "status": "affected",
+                    "sex": "invalid_sex",
+                    "condition": "Cystic fibrosis",
+                }
+            ],
+            ("previous_children", "sex"),
+        ),
+    ],
+)
+def test_router_rejects_invalid_step7_enums(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    entries: list[dict],
+    expected_fragments: tuple[str, ...],
+) -> None:
+    monkeypatch.delenv("GENEGUARD_REFERENCE_INDEX", raising=False)
+    monkeypatch.delenv("GENEGUARD_ALLOW_LIVE_CLINVAR", raising=False)
+    response = _post(
+        api_client,
+        _vcf_text([]),
+        _vcf_text([]),
+        data={field: json.dumps(entries)},
+    )
+    assert response.status_code == 422
+    body = response.json()
+    assert set(body) == {"detail"}
+    for fragment in expected_fragments:
+        assert fragment in body["detail"]
+    assert "Traceback" not in response.text
+    assert "pydantic" not in body["detail"].lower()
+
+
+def test_router_rejects_step7_entry_count_and_text_limits(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GENEGUARD_REFERENCE_INDEX", raising=False)
+    monkeypatch.delenv("GENEGUARD_ALLOW_LIVE_CLINVAR", raising=False)
+    p1 = _vcf_text([])
+    p2 = _vcf_text([])
+
+    too_many_relatives = [
+        {
+            "relationship": "sibling",
+            "condition": f"Condition {index}",
+        }
+        for index in range(201)
+    ]
+    relative_response = _post(
+        api_client,
+        p1,
+        p2,
+        data={"family_history": json.dumps(too_many_relatives)},
+    )
+    assert relative_response.status_code == 422
+    assert "200" in relative_response.json()["detail"]
+    assert "family_history" in relative_response.json()["detail"]
+
+    too_many_children = [
+        {
+            "status": "unaffected",
+            "condition": f"Condition {index}",
+        }
+        for index in range(51)
+    ]
+    child_response = _post(
+        api_client,
+        p1,
+        p2,
+        data={"previous_children": json.dumps(too_many_children)},
+    )
+    assert child_response.status_code == 422
+    assert "50" in child_response.json()["detail"]
+    assert "previous_children" in child_response.json()["detail"]
+
+    long_relative = [
+        {
+            "relationship": "sibling",
+            "condition": "C" * 201,
+        }
+    ]
+    long_relative_response = _post(
+        api_client,
+        p1,
+        p2,
+        data={"family_history": json.dumps(long_relative)},
+    )
+    assert long_relative_response.status_code == 422
+    assert "condition" in long_relative_response.json()["detail"]
+    assert "200" in long_relative_response.json()["detail"]
+
+    long_child = [
+        {
+            "status": "affected",
+            "condition": "Cystic fibrosis",
+            "notes": "N" * 201,
+        }
+    ]
+    long_child_response = _post(
+        api_client,
+        p1,
+        p2,
+        data={"previous_children": json.dumps(long_child)},
+    )
+    assert long_child_response.status_code == 422
+    assert "notes" in long_child_response.json()["detail"]
+    assert "200" in long_child_response.json()["detail"]
+
+    malformed_children = _post(
+        api_client,
+        p1,
+        p2,
+        data={"previous_children": "{not-json"},
+    )
+    assert malformed_children.status_code == 422
+    assert "previous_children" in malformed_children.json()["detail"]
+    assert set(malformed_children.json()) == {"detail"}
+
+
+def test_router_step7_shuffled_family_history_output_is_deterministic(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_provider_cls,
+) -> None:
+    _configure_live_provider(
+        monkeypatch,
+        fake_provider_cls,
+        {
+            CFTR: _annotation(),
+        },
+    )
+    history = [
+        {
+            "relationship": "sibling",
+            "health_status": "affected",
+            "condition": "Cystic fibrosis",
+            "gene": "CFTR",
+            "side": "maternal",
+        },
+        {
+            "relationship": "cousin",
+            "health_status": "unaffected",
+            "condition": "Unmatched condition",
+        },
+        {
+            "relationship": "mother",
+            "health_status": "unaffected",
+            "condition": "Cystic fibrosis",
+            "gene": "CFTR",
+        },
+    ]
+    p1 = _vcf_text([_variant_line()])
+    p2 = _vcf_text([_variant_line()])
+
+    first = _post(
+        api_client,
+        p1,
+        p2,
+        data={"family_history": json.dumps(history)},
+    )
+    shuffled = _post(
+        api_client,
+        p1,
+        p2,
+        data={"family_history": json.dumps(list(reversed(history)))},
+    )
+    assert first.status_code == 200
+    assert shuffled.status_code == 200
+    assert first.json() == shuffled.json()
