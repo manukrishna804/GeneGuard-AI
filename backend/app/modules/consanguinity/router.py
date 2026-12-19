@@ -14,6 +14,7 @@ from fastapi import (
     Form,
     HTTPException,
     Request,
+    Response,
     UploadFile,
 )
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -24,6 +25,11 @@ from .reference_index import read_index_info
 from .carrier_frequencies import (
     CarrierFrequencyError,
     load_carrier_frequencies,
+)
+from .explanation import (
+    explain,
+    get_llm_provider,
+    is_llm_enabled,
 )
 from .report_builder import render_report_html
 from .request_parsing import (
@@ -38,6 +44,7 @@ from .schemas import (
     AnnotationStatusResponse,
     CarrierFrequencyStatus,
     ConsanguinityInfo,
+    Explanation,
     OffspringRiskAssessmentResponse,
 )
 from .service import assess_offspring_risk_from_vcfs
@@ -53,6 +60,7 @@ router = APIRouter(
 
 _GENERIC_ERROR_DETAIL = "Assessment failed due to an internal error."
 _REPORT_MAX_BODY_BYTES = 2 * 1024 * 1024
+_EXPLAIN_MAX_BODY_BYTES = 2 * 1024 * 1024
 _REPORT_DOWNLOAD_FILENAME = "geneguard_module4_report.html"
 _REPORT_SECURITY_HEADERS = {
     "Content-Security-Policy": (
@@ -226,6 +234,7 @@ def _build_annotation_status() -> AnnotationStatusResponse:
     )
     max_vcf_mb = read_max_vcf_mb(logger=logger)
     carrier_frequencies = _build_carrier_frequency_status()
+    llm_enabled = is_llm_enabled()
 
     if reference_index_path:
         index_file_name = _basename_only(reference_index_path)
@@ -277,6 +286,7 @@ def _build_annotation_status() -> AnnotationStatusResponse:
             live_clinvar_enabled=live_clinvar_enabled,
             max_vcf_mb=max_vcf_mb,
             carrier_frequencies=carrier_frequencies,
+            llm_enabled=llm_enabled,
         )
 
     if live_clinvar_enabled:
@@ -287,6 +297,7 @@ def _build_annotation_status() -> AnnotationStatusResponse:
             live_clinvar_enabled=True,
             max_vcf_mb=max_vcf_mb,
             carrier_frequencies=carrier_frequencies,
+            llm_enabled=llm_enabled,
         )
 
     return AnnotationStatusResponse(
@@ -296,6 +307,7 @@ def _build_annotation_status() -> AnnotationStatusResponse:
         live_clinvar_enabled=False,
         max_vcf_mb=max_vcf_mb,
         carrier_frequencies=carrier_frequencies,
+        llm_enabled=llm_enabled,
     )
 
 
@@ -553,3 +565,73 @@ async def report(
         media_type="text/html",
         headers=headers,
     )
+
+
+@router.post("/explain", response_model=Explanation)
+async def explain_assessment(
+    request: Request,
+    response: Response,
+) -> Explanation | JSONResponse:
+    """
+    Return a grounded plain-language explanation for an assessment response.
+
+    The request body is a JSON OffspringRiskAssessmentResponse. LLM output
+    is used only when explicitly enabled and a provider is registered and
+    passes validation; otherwise a deterministic template is returned.
+    Nothing is stored, and the request body is never logged.
+    """
+
+    body, too_large = await _read_report_body(
+        request,
+        _EXPLAIN_MAX_BODY_BYTES,
+    )
+    if too_large:
+        return _error_response(
+            413,
+            "Explanation request body exceeds the 2 MB limit.",
+        )
+    if not body:
+        return _error_response(
+            422,
+            "Invalid explanation request: request body must be JSON.",
+        )
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return _error_response(
+            422,
+            "Invalid explanation request: request body must be valid JSON.",
+        )
+    if not isinstance(payload, dict):
+        return _error_response(
+            422,
+            "Invalid explanation request: JSON body must be an object.",
+        )
+    try:
+        assessment = OffspringRiskAssessmentResponse.model_validate(
+            payload
+        )
+    except ValidationError:
+        return _error_response(
+            422,
+            "Invalid explanation request: body does not match the "
+            "assessment response schema.",
+        )
+    provider = get_llm_provider()
+    enabled = is_llm_enabled(provider)
+    try:
+        result = await run_in_threadpool(
+            explain,
+            assessment,
+            provider,
+            enabled,
+        )
+    except Exception:
+        logger.info("Explanation generation failed unexpectedly")
+        return _error_response(
+            500,
+            "Explanation could not be generated.",
+        )
+    for header, value in _REPORT_SECURITY_HEADERS.items():
+        response.headers[header] = value
+    return result

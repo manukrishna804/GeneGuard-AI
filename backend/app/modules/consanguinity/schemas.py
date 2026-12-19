@@ -905,6 +905,27 @@ class AnnotationStatusResponse(BaseModel):
         default_factory=CarrierFrequencyStatus
     )
 
+    llm_enabled: bool = False
+
+
+class Explanation(BaseModel):
+    """
+    Grounded plain-language explanation of an assessment response.
+
+    The explanation never changes computed probabilities, classifications,
+    inheritance models, or recommendations.
+    """
+
+    text: str
+
+    method: Literal["llm", "template"]
+
+    validated: bool
+
+    problems: List[str] = Field(default_factory=list)
+
+    provider_error: Optional[str] = None
+
 
 # ============================================================
 # INTERVENTION / PRECONCEPTION RECOMMENDATION

@@ -2418,3 +2418,293 @@ def test_router_report_leaves_temp_files_untouched_and_legacy_still_works(
         kwargs.get("dir") == str(tmp_path) for kwargs in calls
     )
     assert list(tmp_path.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# 12. Step 12b: grounded explanation endpoint
+# ---------------------------------------------------------------------------
+
+
+def _explain_payload() -> dict[str, Any]:
+    return {
+        "status": "completed",
+        "findings": [
+            {
+                "finding_id": "finding-explain-api",
+                "finding_type": "shared_variant",
+                "gene": "CFTR",
+                "condition": "Cystic fibrosis",
+                "inheritance": "autosomal_recessive",
+                "parent1_status": "carrier",
+                "parent2_status": "carrier",
+                "eligibility": "eligible",
+                "reason_code": "calculated",
+                "reason": "Grounded reason marker for API.",
+                "calculation": {
+                    "affected_probability": 0.25,
+                    "carrier_probability": 0.5,
+                    "unaffected_probability": 0.25,
+                },
+            }
+        ],
+    }
+
+
+class _RouterFakeProvider:
+    def __init__(self, output: str = "", error: Exception | None = None):
+        self.output = output
+        self.error = error
+        self.calls: list[tuple[str, str]] = []
+
+    def generate(self, system_prompt: str, user_prompt: str) -> str:
+        self.calls.append((system_prompt, user_prompt))
+        if self.error is not None:
+            raise self.error
+        return self.output
+
+
+def test_router_explain_template_when_disabled_with_security_headers(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.modules.consanguinity import explanation as explanation_module
+
+    monkeypatch.delenv("GENEGUARD_LLM_ENABLED", raising=False)
+    monkeypatch.setattr(
+        explanation_module,
+        "_llm_provider",
+        explanation_module.NullProvider(),
+    )
+    response = api_client.post(
+        "/consanguinity/explain",
+        json=_explain_payload(),
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.headers["content-security-policy"] == _REPORT_CSP
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["cache-control"] == "no-store"
+    body = response.json()
+    assert set(body) == {
+        "text",
+        "method",
+        "validated",
+        "problems",
+        "provider_error",
+    }
+    assert body["method"] == "template"
+    assert body["validated"] is True
+    assert body["provider_error"] is None
+    assert "CFTR" in body["text"]
+    assert "Grounded reason marker for API." in body["text"]
+    assert "clinical geneticist" in body["text"]
+    assert "each pregnancy" in body["text"]
+    assert any(
+        "disabled" in problem.lower() for problem in body["problems"]
+    )
+
+    monkeypatch.setenv("GENEGUARD_LLM_ENABLED", "1")
+    still_null = api_client.post(
+        "/consanguinity/explain",
+        json=_explain_payload(),
+    )
+    assert still_null.status_code == 200
+    assert still_null.json()["method"] == "template"
+
+
+def test_router_explain_uses_registered_provider_when_enabled(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.modules.consanguinity import explanation as explanation_module
+
+    monkeypatch.setenv("GENEGUARD_LLM_ENABLED", "1")
+    provider = _RouterFakeProvider(
+        "CFTR was assessed with an affected probability of 25%."
+    )
+    monkeypatch.setattr(explanation_module, "_llm_provider", provider)
+    response = api_client.post(
+        "/consanguinity/explain",
+        json=_explain_payload(),
+    )
+    assert response.status_code == 200
+    assert response.headers["content-security-policy"] == _REPORT_CSP
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["cache-control"] == "no-store"
+    body = response.json()
+    assert body == {
+        "text": (
+            "CFTR was assessed with an affected probability of 25%."
+        ),
+        "method": "llm",
+        "validated": True,
+        "problems": [],
+        "provider_error": None,
+    }
+    assert len(provider.calls) == 1
+    system_prompt, user_prompt = provider.calls[0]
+    assert system_prompt == explanation_module.SYSTEM_PROMPT
+    assert '"gene": "CFTR"' in user_prompt
+    assert "Grounded reason marker for API." in user_prompt
+
+
+def test_router_explain_invalid_llm_output_and_provider_error_fall_back(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.modules.consanguinity import explanation as explanation_module
+
+    monkeypatch.setenv("GENEGUARD_LLM_ENABLED", "1")
+    bad = _RouterFakeProvider("There is a 73% chance.")
+    monkeypatch.setattr(explanation_module, "_llm_provider", bad)
+    bad_response = api_client.post(
+        "/consanguinity/explain",
+        json=_explain_payload(),
+    )
+    assert bad_response.status_code == 200
+    bad_body = bad_response.json()
+    assert bad_body["method"] == "template"
+    assert bad_body["validated"] is True
+    assert any("73%" in problem for problem in bad_body["problems"])
+    assert "73%" not in bad_body["text"]
+
+    secret = "ROUTER_PROVIDER_SECRET_TOKEN"
+    failing = _RouterFakeProvider(error=RuntimeError(secret))
+    monkeypatch.setattr(explanation_module, "_llm_provider", failing)
+    error_response = api_client.post(
+        "/consanguinity/explain",
+        json=_explain_payload(),
+    )
+    assert error_response.status_code == 200
+    error_body = error_response.json()
+    assert error_body["method"] == "template"
+    assert error_body["provider_error"] == (
+        "LLM provider failed; deterministic template used."
+    )
+    assert secret not in error_response.text
+    assert "Traceback" not in error_response.text
+
+
+def test_router_explain_rejects_invalid_json_and_schema_safely(
+    api_client: TestClient,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    json_marker = "EXPLAIN_JSON_SECRET_MARKER"
+    invalid_json = b'{"status": "' + json_marker.encode("utf-8") + b'"'
+    with caplog.at_level(
+        logging.INFO,
+        logger="app.modules.consanguinity.router",
+    ):
+        invalid_response = api_client.post(
+            "/consanguinity/explain",
+            content=invalid_json,
+            headers={"content-type": "application/json"},
+        )
+    assert invalid_response.status_code == 422
+    assert invalid_response.json() == {
+        "detail": (
+            "Invalid explanation request: request body must be valid JSON."
+        )
+    }
+    assert json_marker not in invalid_response.text
+    assert json_marker not in caplog.text
+    assert "Traceback" not in invalid_response.text
+
+    schema_marker = "EXPLAIN_SCHEMA_SECRET_MARKER"
+    invalid_schema = api_client.post(
+        "/consanguinity/explain",
+        json={"status": "completed", "risks": [{"gene": schema_marker}]},
+    )
+    assert invalid_schema.status_code == 422
+    assert invalid_schema.json() == {
+        "detail": (
+            "Invalid explanation request: body does not match the "
+            "assessment response schema."
+        )
+    }
+    assert schema_marker not in invalid_schema.text
+
+    scalar = api_client.post(
+        "/consanguinity/explain",
+        json=[schema_marker],
+    )
+    assert scalar.status_code == 422
+    assert scalar.json() == {
+        "detail": (
+            "Invalid explanation request: JSON body must be an object."
+        )
+    }
+    assert schema_marker not in scalar.text
+
+    empty = api_client.post(
+        "/consanguinity/explain",
+        content=b"",
+        headers={"content-type": "application/json"},
+    )
+    assert empty.status_code == 422
+    assert empty.json() == {
+        "detail": (
+            "Invalid explanation request: request body must be JSON."
+        )
+    }
+
+    bad_utf8 = api_client.post(
+        "/consanguinity/explain",
+        content=b"\xff\xfe",
+        headers={"content-type": "application/json"},
+    )
+    assert bad_utf8.status_code == 422
+    assert bad_utf8.json() == {
+        "detail": (
+            "Invalid explanation request: request body must be valid JSON."
+        )
+    }
+
+    oversize = b'{"status":"' + (b"A" * (2 * 1024 * 1024)) + b'"}'
+    too_large = api_client.post(
+        "/consanguinity/explain",
+        content=oversize,
+        headers={"content-type": "application/json"},
+    )
+    assert too_large.status_code == 413
+    assert too_large.json() == {
+        "detail": "Explanation request body exceeds the 2 MB limit."
+    }
+
+
+def test_router_annotation_status_includes_llm_enabled_flag(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.modules.consanguinity import explanation as explanation_module
+
+    monkeypatch.delenv("GENEGUARD_REFERENCE_INDEX", raising=False)
+    monkeypatch.delenv("GENEGUARD_ALLOW_LIVE_CLINVAR", raising=False)
+    monkeypatch.delenv("GENEGUARD_LLM_ENABLED", raising=False)
+    monkeypatch.setattr(
+        explanation_module,
+        "_llm_provider",
+        explanation_module.NullProvider(),
+    )
+    disabled = api_client.get("/consanguinity/annotation-status")
+    assert disabled.status_code == 200
+    assert disabled.json()["llm_enabled"] is False
+
+    monkeypatch.setenv("GENEGUARD_LLM_ENABLED", "1")
+    env_only = api_client.get("/consanguinity/annotation-status")
+    assert env_only.status_code == 200
+    assert env_only.json()["llm_enabled"] is False
+
+    monkeypatch.setattr(
+        explanation_module,
+        "_llm_provider",
+        _RouterFakeProvider("CFTR is explained."),
+    )
+    enabled = api_client.get("/consanguinity/annotation-status")
+    assert enabled.status_code == 200
+    assert enabled.json()["llm_enabled"] is True
+
+    monkeypatch.delenv("GENEGUARD_LLM_ENABLED", raising=False)
+    provider_only = api_client.get("/consanguinity/annotation-status")
+    assert provider_only.status_code == 200
+    assert provider_only.json()["llm_enabled"] is False
