@@ -2219,3 +2219,202 @@ def test_router_annotation_status_includes_carrier_frequency_configuration(
     assert missing_payload["carrier_frequencies"]["error"]
     assert str(tmp_path) not in missing_response.text
     assert "private_status_dir" not in missing_response.text
+
+
+# ---------------------------------------------------------------------------
+# 11. Step 12a HTML report endpoint
+# ---------------------------------------------------------------------------
+
+
+_REPORT_CSP = (
+    "default-src 'none'; style-src 'unsafe-inline'; "
+    "base-uri 'none'; form-action 'none'"
+)
+
+
+def test_router_report_returns_html_with_security_headers_and_download(
+    api_client: TestClient,
+) -> None:
+    payload = {
+        "status": "completed",
+        "assessment_id": "assess-api-report",
+        "unclassified_variant_count": 2,
+        "warnings": ["API warning marker"],
+    }
+    response = api_client.post(
+        "/consanguinity/report",
+        json=payload,
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    assert response.headers["content-security-policy"] == _REPORT_CSP
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["cache-control"] == "no-store"
+    assert "content-disposition" not in response.headers
+    assert response.text.startswith("<!DOCTYPE html>")
+    assert "assess-api-report" in response.text
+    assert "API warning marker" in response.text
+    assert "Topics to discuss with a clinical geneticist" in response.text
+    assert "<script" not in response.text.lower()
+
+    download = api_client.post(
+        "/consanguinity/report?download=true",
+        json=payload,
+    )
+    assert download.status_code == 200
+    assert download.headers["content-disposition"] == (
+        'attachment; filename="geneguard_module4_report.html"'
+    )
+    assert download.headers["content-security-policy"] == _REPORT_CSP
+    assert download.headers["x-content-type-options"] == "nosniff"
+    assert download.headers["cache-control"] == "no-store"
+    assert download.text.startswith("<!DOCTYPE html>")
+    assert "assess-api-report" in download.text
+
+    no_download = api_client.post(
+        "/consanguinity/report?download=false",
+        json=payload,
+    )
+    assert no_download.status_code == 200
+    assert "content-disposition" not in no_download.headers
+
+
+def test_router_report_rejects_invalid_json_and_schema_safely(
+    api_client: TestClient,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    json_marker = "REPORT_JSON_SECRET_MARKER"
+    invalid_json = b'{"status": "' + json_marker.encode("utf-8") + b'"'
+    with caplog.at_level(
+        logging.INFO,
+        logger="app.modules.consanguinity.router",
+    ):
+        invalid_response = api_client.post(
+            "/consanguinity/report",
+            content=invalid_json,
+            headers={"content-type": "application/json"},
+        )
+    assert invalid_response.status_code == 422
+    assert invalid_response.json() == {
+        "detail": (
+            "Invalid report request: request body must be valid JSON."
+        )
+    }
+    assert json_marker not in invalid_response.text
+    assert json_marker not in caplog.text
+    assert "Traceback" not in invalid_response.text
+
+    schema_marker = "REPORT_SCHEMA_SECRET_MARKER"
+    invalid_schema = api_client.post(
+        "/consanguinity/report",
+        json={
+            "status": "completed",
+            "risks": [{"gene": schema_marker}],
+        },
+    )
+    assert invalid_schema.status_code == 422
+    assert invalid_schema.json() == {
+        "detail": (
+            "Invalid report request: body does not match the "
+            "assessment response schema."
+        )
+    }
+    assert schema_marker not in invalid_schema.text
+    assert "Traceback" not in invalid_schema.text
+
+    scalar = api_client.post(
+        "/consanguinity/report",
+        json=[schema_marker],
+    )
+    assert scalar.status_code == 422
+    assert scalar.json() == {
+        "detail": "Invalid report request: JSON body must be an object."
+    }
+    assert schema_marker not in scalar.text
+
+    empty = api_client.post(
+        "/consanguinity/report",
+        content=b"",
+        headers={"content-type": "application/json"},
+    )
+    assert empty.status_code == 422
+    assert empty.json() == {
+        "detail": (
+            "Invalid report request: request body must be JSON."
+        )
+    }
+
+    bad_utf8 = api_client.post(
+        "/consanguinity/report",
+        content=b"\xff\xfe",
+        headers={"content-type": "application/json"},
+    )
+    assert bad_utf8.status_code == 422
+    assert bad_utf8.json() == {
+        "detail": (
+            "Invalid report request: request body must be valid JSON."
+        )
+    }
+
+
+def test_router_report_rejects_oversize_body_with_413(
+    api_client: TestClient,
+) -> None:
+    oversize = b'{"status":"' + (b"A" * (2 * 1024 * 1024)) + b'"}'
+    response = api_client.post(
+        "/consanguinity/report",
+        content=oversize,
+        headers={"content-type": "application/json"},
+    )
+    assert response.status_code == 413
+    assert response.json() == {
+        "detail": "Report request body exceeds the 2 MB limit."
+    }
+
+
+def test_router_report_leaves_temp_files_untouched_and_legacy_still_works(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_provider_cls,
+    tmp_path: Path,
+) -> None:
+    _configure_live_provider(
+        monkeypatch,
+        fake_provider_cls,
+        {CFTR: _annotation()},
+    )
+    real_named_temp = tempfile.NamedTemporaryFile
+    calls: list[dict[str, Any]] = []
+
+    def tracking_named_temp(*args, **kwargs):
+        kwargs["dir"] = str(tmp_path)
+        calls.append(dict(kwargs))
+        return real_named_temp(*args, **kwargs)
+
+    monkeypatch.setattr(
+        router_module.tempfile,
+        "NamedTemporaryFile",
+        tracking_named_temp,
+    )
+
+    report = api_client.post(
+        "/consanguinity/report",
+        json={
+            "status": "completed",
+            "assessment_id": "stateless-report-marker",
+        },
+    )
+    assert report.status_code == 200
+    assert "stateless-report-marker" in report.text
+    assert calls == []
+    assert list(tmp_path.iterdir()) == []
+
+    vcf = _vcf_text([_variant_line()])
+    legacy = _post(api_client, vcf, vcf)
+    assert legacy.status_code == 200
+    assert len(legacy.json()["risks"]) == 1
+    assert calls
+    assert all(
+        kwargs.get("dir") == str(tmp_path) for kwargs in calls
+    )
+    assert list(tmp_path.iterdir()) == []

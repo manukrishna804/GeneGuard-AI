@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -12,9 +13,11 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Request,
     UploadFile,
 )
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from .reference_index import read_index_info
@@ -22,6 +25,7 @@ from .carrier_frequencies import (
     CarrierFrequencyError,
     load_carrier_frequencies,
 )
+from .report_builder import render_report_html
 from .request_parsing import (
     MAX_VCF_CHUNK_SIZE,
     RequestFieldError,
@@ -48,6 +52,16 @@ router = APIRouter(
 )
 
 _GENERIC_ERROR_DETAIL = "Assessment failed due to an internal error."
+_REPORT_MAX_BODY_BYTES = 2 * 1024 * 1024
+_REPORT_DOWNLOAD_FILENAME = "geneguard_module4_report.html"
+_REPORT_SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'unsafe-inline'; "
+        "base-uri 'none'; form-action 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+}
 
 
 def _error_response(
@@ -66,6 +80,27 @@ def _remove_file(path: str | None) -> None:
     with suppress(OSError):
         if os.path.exists(path):
             os.remove(path)
+
+
+async def _read_report_body(
+    request: Request,
+    max_bytes: int,
+) -> tuple[bytes, bool]:
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > max_bytes:
+                return b"", True
+        except ValueError:
+            pass
+    buffer = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        buffer.extend(chunk)
+        if len(buffer) > max_bytes:
+            return b"", True
+    return bytes(buffer), False
 
 
 def _basename_only(path_value: str) -> str | None:
@@ -449,3 +484,72 @@ async def annotation_status() -> AnnotationStatusResponse:
     """
 
     return _build_annotation_status()
+
+
+@router.post(
+    "/report",
+    response_class=HTMLResponse,
+    response_model=None,
+)
+async def report(
+    request: Request,
+    download: bool = False,
+) -> HTMLResponse | JSONResponse:
+    """
+    Render a standalone HTML report for an existing assessment response.
+
+    The request body is a JSON OffspringRiskAssessmentResponse. Nothing is
+    stored, and the request body is never logged.
+    """
+
+    body, too_large = await _read_report_body(
+        request,
+        _REPORT_MAX_BODY_BYTES,
+    )
+    if too_large:
+        return _error_response(
+            413,
+            "Report request body exceeds the 2 MB limit.",
+        )
+    if not body:
+        return _error_response(
+            422,
+            "Invalid report request: request body must be JSON.",
+        )
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return _error_response(
+            422,
+            "Invalid report request: request body must be valid JSON.",
+        )
+    if not isinstance(payload, dict):
+        return _error_response(
+            422,
+            "Invalid report request: JSON body must be an object.",
+        )
+    try:
+        assessment = OffspringRiskAssessmentResponse.model_validate(
+            payload
+        )
+    except ValidationError:
+        return _error_response(
+            422,
+            "Invalid report request: body does not match the "
+            "assessment response schema.",
+        )
+    try:
+        html_content = render_report_html(assessment)
+    except Exception:
+        logger.exception("Unexpected error while rendering report")
+        return _error_response(500, "Report could not be rendered.")
+    headers = dict(_REPORT_SECURITY_HEADERS)
+    if download:
+        headers["Content-Disposition"] = (
+            f'attachment; filename="{_REPORT_DOWNLOAD_FILENAME}"'
+        )
+    return HTMLResponse(
+        content=html_content,
+        media_type="text/html",
+        headers=headers,
+    )
