@@ -133,17 +133,17 @@ def _offspring_result_from_finding(
         unaffected_probability=calculation.unaffected_probability,
     )
     explanation = interpret_variant_risk(variant_risk)
-    caveat_parts = [
-        caveat.strip()
-        for caveat in finding.caveats
-        if caveat and caveat.strip()
-    ]
-    if caveat_parts:
+    sentence_parts: List[str] = []
+    for raw_part in (*finding.caveats, *finding.missing_evidence):
+        part = raw_part.strip() if raw_part else ""
+        if part and part not in sentence_parts:
+            sentence_parts.append(part)
+    if sentence_parts:
         suffix = " ".join(
             part
             if part.endswith((".", "!", "?"))
             else f"{part}."
-            for part in caveat_parts
+            for part in sentence_parts
         )
         explanation = f"{explanation} {suffix}"
 
@@ -626,6 +626,37 @@ def build_assessment_response(
                     "could not be calculated because parental sex was "
                     "not supplied or was insufficient to assign "
                     "maternal and paternal roles."
+                )
+
+            compound_het_findings = [
+                finding
+                for finding in findings
+                if finding.finding_type
+                == FindingType.SAME_GENE_DIFFERENT_VARIANT
+            ]
+            if any(
+                finding.eligibility == FindingEligibility.ELIGIBLE
+                for finding in compound_het_findings
+            ):
+                limitations.append(
+                    "Compound-heterozygous risk calculations rely on "
+                    "transcript/MANE-consistent annotation of both "
+                    "variants, which is not verified in this assessment."
+                )
+            if any(
+                finding.reason_code
+                in {
+                    EligibilityReason.PHASE_UNRESOLVED,
+                    EligibilityReason.COMPOUND_HET_CONDITION_MISMATCH,
+                    EligibilityReason.COMPOUND_HET_EVIDENCE_MISSING,
+                    EligibilityReason.PENDING_COMPOUND_HET_EVALUATION,
+                }
+                for finding in compound_het_findings
+            ):
+                limitations.append(
+                    "One or more same-gene variant pairs remain "
+                    "unresolved because of missing phase information or "
+                    "incompatible/missing condition annotation."
                 )
 
         if final_unclassified_count > 0:

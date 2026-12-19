@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Iterable, NamedTuple, Optional
 
+from .compound_het import evaluate_compound_het
 from .genetics_engine import (
     InheritanceMode,
     ParentGenotype,
@@ -30,6 +31,7 @@ from .schemas import (
     ParentSex,
     RiskFinding,
     VariantClassification,
+    Zygosity,
 )
 from .status_mapper import genotype_label, zygosity_to_genotype
 from .variant_comparator import variant_key
@@ -63,11 +65,55 @@ _OTHER_PARENT_UNCERTAIN_REASON = (
     "definitive risk calculation."
 )
 
-_PENDING_COMPOUND_REASON = (
-    "Potential biallelic/compound-heterozygous scenario. Whether the "
-    "offspring could inherit both variants and be affected depends on "
-    "condition compatibility and evidence that is evaluated in a later "
-    "stage; no probability was calculated."
+_COMPOUND_HET_AR_ONLY_REASON = (
+    "compound-heterozygous evaluation is implemented for autosomal "
+    "recessive conditions only"
+)
+
+_COMPOUND_HET_CONDITION_MISMATCH_REASON = (
+    "The two variants are annotated with different conditions; "
+    "compound-heterozygous condition compatibility is not established."
+)
+
+_COMPOUND_HET_EVIDENCE_MISSING_REASON = (
+    "Condition compatibility could not be determined because condition "
+    "annotation is missing for one or both variants; compound-heterozygous "
+    "evidence is incomplete."
+)
+
+_COMPOUND_HET_PHASE_UNRESOLVED_REASON = (
+    "Parent {parent_number} carries multiple qualifying variants in this "
+    "gene; phase (cis versus trans) is unresolved, so compound-heterozygous "
+    "risk was not calculated."
+)
+
+_COMPOUND_HET_KNOWN_TRANS_REASON = (
+    "Parent {parent_number} has a known trans multiallelic genotype with "
+    "multiple qualifying variants in this gene; the parent may be affected "
+    "or compound heterozygous and needs clinical review."
+)
+
+_COMPOUND_HET_CALCULATED_REASON = (
+    "Offspring probabilities were calculated for a compound-heterozygous "
+    "pair under autosomal recessive inheritance using independent "
+    "parental transmission probabilities."
+)
+
+_COMPOUND_HET_MISSING_TRANSCRIPT = (
+    "transcript/MANE-consistent annotation of both variants not verified"
+)
+
+_COMPOUND_HET_MISSING_CONFIRMATION = (
+    "confirmation of both variants (and ideally testing a clinically "
+    "affected relative or the other parent) recommended"
+)
+
+_COMPOUND_HET_MISSING_CONDITION = (
+    "condition/disease association for one or both variants"
+)
+
+_COMPOUND_HET_MISSING_PHASE = (
+    "phase of the parent's variants in this gene (cis vs trans)"
 )
 
 _NO_GENE_ASSIGNED_REASON = (
@@ -908,8 +954,135 @@ def _build_parent_only_findings(
     return results
 
 
+def _qualifying_variants_in_gene(
+    profile: ParentGeneticProfile,
+    gene: Optional[str],
+) -> list[GeneticVariant]:
+    if gene is None:
+        return []
+    return [
+        variant
+        for variant in profile.variants
+        if variant.classification in _QUALIFYING_CLASSIFICATIONS
+        and _normalize_gene(variant.gene) == gene
+    ]
+
+
+def _is_known_trans_genotype(genotype: Optional[str]) -> bool:
+    if not genotype:
+        return False
+    text = str(genotype).strip()
+    if "/" not in text and "|" not in text:
+        return False
+    parts = text.replace("|", "/").split("/")
+    if len(parts) != 2:
+        return False
+    first, second = parts[0].strip(), parts[1].strip()
+    if not first.isdigit() or not second.isdigit():
+        return False
+    first_value = int(first)
+    second_value = int(second)
+    return (
+        first_value > 0
+        and second_value > 0
+        and first_value != second_value
+    )
+
+
+def _has_known_trans_multiallelic(
+    variants: list[GeneticVariant],
+) -> bool:
+    by_site: dict[tuple, list[GeneticVariant]] = {}
+    for variant in variants:
+        key = variant_key(variant)
+        by_site.setdefault((key[0], key[1]), []).append(variant)
+    for group in by_site.values():
+        if len(group) > 1 and any(
+            _is_known_trans_genotype(variant.genotype)
+            for variant in group
+        ):
+            return True
+    return False
+
+
+def _compound_het_parent_status(
+    variant: GeneticVariant,
+) -> str:
+    name = (
+        variant.variant_name
+        or _variant_id(variant)
+        or "unknown variant"
+    )
+    return f"carrier of {name}"
+
+
+def _resolve_compound_het_inheritance(
+    parent1_variant: GeneticVariant,
+    parent2_variant: GeneticVariant,
+    caveats: list[str],
+) -> tuple[
+    InheritanceResolution,
+    InheritanceResolution,
+    Optional[str],
+    Optional[str],
+]:
+    resolution1 = resolve_inheritance_detailed(parent1_variant)
+    resolution2 = resolve_inheritance_detailed(parent2_variant)
+
+    for resolution in (resolution1, resolution2):
+        if resolution.unparsed_inheritance_text:
+            _append_unique(
+                caveats,
+                "Inheritance annotation "
+                f"{resolution.unparsed_inheritance_text!r} could not be "
+                "interpreted.",
+            )
+
+    if (
+        resolution1.source == INHERITANCE_SOURCE_CONDITION_MAPPING
+        or resolution2.source == INHERITANCE_SOURCE_CONDITION_MAPPING
+    ):
+        _append_unique(caveats, _DEVELOPMENT_MAPPING_CAVEAT)
+
+    if resolution1.mode != resolution2.mode:
+        _append_unique(
+            caveats,
+            "The two variants resolve to different inheritance models "
+            f"(parent1={resolution1.mode.value}, "
+            f"parent2={resolution2.mode.value}).",
+        )
+
+    if (
+        resolution1.mode == resolution2.mode
+        and resolution1.mode != InheritanceMode.UNKNOWN
+    ):
+        inheritance_value: Optional[str] = resolution1.mode.value
+        sources = {resolution1.source, resolution2.source}
+        if INHERITANCE_SOURCE_CONDITION_MAPPING in sources:
+            source: Optional[str] = (
+                INHERITANCE_SOURCE_CONDITION_MAPPING
+            )
+        elif INHERITANCE_SOURCE_VARIANT in sources:
+            source = INHERITANCE_SOURCE_VARIANT
+        else:
+            source = None
+    else:
+        inheritance_value = None
+        source = None
+
+    return (
+        resolution1,
+        resolution2,
+        inheritance_value,
+        source,
+    )
+
+
 def _build_same_gene_findings(
     comparison: ParentComparisonResult,
+    parent1: ParentGeneticProfile,
+    parent2: ParentGeneticProfile,
+    penetrance: float | None,
 ) -> list[RiskFinding]:
     results: list[RiskFinding] = []
 
@@ -918,24 +1091,33 @@ def _build_same_gene_findings(
         parent2_variant = pair.parent2_variant
         caveats: list[str] = []
 
-        mode, source = _resolve_pair_inheritance(
+        gene = _normalize_gene(pair.gene)
+        (
+            resolution1,
+            resolution2,
+            inheritance_value,
+            source,
+        ) = _resolve_compound_het_inheritance(
             parent1_variant,
             parent2_variant,
             caveats,
         )
+        mode1 = resolution1.mode
+        mode2 = resolution2.mode
 
         if pair.conditions_compatible is True:
             _append_unique(
                 caveats,
                 "The two variants are annotated with compatible "
-                "conditions, but phase and clinical evidence are not "
-                "resolved here.",
+                "conditions; transcript compatibility and clinical "
+                "significance are not verified here.",
             )
         elif pair.conditions_compatible is False:
             _append_unique(
                 caveats,
                 "The two variants are annotated with different "
-                "conditions; condition compatibility is not established.",
+                "conditions; compound-heterozygous condition "
+                "compatibility is not established.",
             )
         else:
             _append_unique(
@@ -948,7 +1130,170 @@ def _build_same_gene_findings(
         for note in pair.notes:
             _append_unique(caveats, note)
 
-        gene = _normalize_gene(pair.gene)
+        _append_unique(
+            caveats,
+            "The variants are carried by different parents, so phase "
+            "across the two parents is not required; an offspring "
+            "inheriting both would carry them in trans.",
+        )
+        _append_unique(
+            caveats,
+            "This compound-heterozygous evaluation is a probabilistic "
+            "risk estimate, not a clinical diagnosis.",
+        )
+
+        known_trans_parent: Optional[int] = None
+        unknown_phase_parent: Optional[int] = None
+        for parent_number, profile in (
+            (1, parent1),
+            (2, parent2),
+        ):
+            qualifying = _qualifying_variants_in_gene(
+                profile,
+                gene,
+            )
+            if len(qualifying) <= 1:
+                continue
+            if _has_known_trans_multiallelic(qualifying):
+                if known_trans_parent is None:
+                    known_trans_parent = parent_number
+            elif unknown_phase_parent is None:
+                unknown_phase_parent = parent_number
+
+        eligibility = FindingEligibility.NOT_CALCULABLE
+        reason_code = EligibilityReason.INHERITANCE_UNKNOWN
+        reason = _INHERITANCE_UNKNOWN_REASON
+        calculation: Optional[FindingCalculation] = None
+        missing_evidence: list[str] = []
+
+        if (
+            mode1 == InheritanceMode.UNKNOWN
+            or mode2 == InheritanceMode.UNKNOWN
+        ):
+            eligibility = FindingEligibility.NOT_CALCULABLE
+            reason_code = EligibilityReason.INHERITANCE_UNKNOWN
+            reason = _INHERITANCE_UNKNOWN_REASON
+        elif (
+            mode1 != InheritanceMode.AUTOSOMAL_RECESSIVE
+            or mode2 != InheritanceMode.AUTOSOMAL_RECESSIVE
+        ):
+            eligibility = FindingEligibility.NOT_CALCULABLE
+            reason_code = EligibilityReason.ENGINE_NOT_CALCULABLE
+            reason = _COMPOUND_HET_AR_ONLY_REASON
+            if mode1 != mode2:
+                reason += (
+                    ". The two variants resolve to different inheritance "
+                    "models "
+                    f"(parent1={mode1.value}, parent2={mode2.value})."
+                )
+        elif known_trans_parent is not None:
+            eligibility = FindingEligibility.NOT_CALCULABLE
+            reason_code = EligibilityReason.PHASE_UNRESOLVED
+            reason = _COMPOUND_HET_KNOWN_TRANS_REASON.format(
+                parent_number=known_trans_parent,
+            )
+        elif unknown_phase_parent is not None:
+            eligibility = FindingEligibility.NOT_CALCULABLE
+            reason_code = EligibilityReason.PHASE_UNRESOLVED
+            reason = _COMPOUND_HET_PHASE_UNRESOLVED_REASON.format(
+                parent_number=unknown_phase_parent,
+            )
+            missing_evidence = [_COMPOUND_HET_MISSING_PHASE]
+        elif pair.conditions_compatible is False:
+            eligibility = FindingEligibility.NOT_CALCULABLE
+            reason_code = (
+                EligibilityReason.COMPOUND_HET_CONDITION_MISMATCH
+            )
+            reason = _COMPOUND_HET_CONDITION_MISMATCH_REASON
+        elif pair.conditions_compatible is None:
+            eligibility = FindingEligibility.PENDING_EVALUATION
+            reason_code = (
+                EligibilityReason.COMPOUND_HET_EVIDENCE_MISSING
+            )
+            reason = _COMPOUND_HET_EVIDENCE_MISSING_REASON
+            missing_evidence = [_COMPOUND_HET_MISSING_CONDITION]
+        elif (
+            parent1_variant.zygosity
+            not in {
+                Zygosity.HETEROZYGOUS,
+                Zygosity.HOMOZYGOUS,
+            }
+            or parent2_variant.zygosity
+            not in {
+                Zygosity.HETEROZYGOUS,
+                Zygosity.HOMOZYGOUS,
+            }
+        ):
+            eligibility = FindingEligibility.NOT_CALCULABLE
+            reason_code = EligibilityReason.PARENT_GENOTYPE_UNKNOWN
+            reason = (
+                "Compound-heterozygous calculation requires each "
+                "parental variant to be heterozygous or homozygous; got "
+                f"parent1 zygosity={parent1_variant.zygosity.value}, "
+                f"parent2 zygosity={parent2_variant.zygosity.value}."
+            )
+        else:
+            evaluation = evaluate_compound_het(
+                parent1_variant.zygosity,
+                parent2_variant.zygosity,
+            )
+            if not evaluation.calculable:
+                eligibility = FindingEligibility.NOT_CALCULABLE
+                reason_code = EligibilityReason.ENGINE_NOT_CALCULABLE
+                reason = (
+                    evaluation.reason
+                    or _ENGINE_FALLBACK_REASON
+                )
+            else:
+                eligibility = FindingEligibility.ELIGIBLE
+                reason_code = EligibilityReason.CALCULATED
+                reason = _COMPOUND_HET_CALCULATED_REASON
+                missing_evidence = [
+                    _COMPOUND_HET_MISSING_TRANSCRIPT,
+                    _COMPOUND_HET_MISSING_CONFIRMATION,
+                ]
+                clinical_affected = (
+                    evaluation.affected * penetrance
+                    if penetrance is not None
+                    else None
+                )
+                trace = list(evaluation.trace)
+                trace.extend(
+                    [
+                        "Parent 1 transmission probability for variant "
+                        f"A: {evaluation.transmission_p1}",
+                        "Parent 2 transmission probability for variant "
+                        f"B: {evaluation.transmission_p2}",
+                    ]
+                )
+                calculation = FindingCalculation(
+                    parent1_genotype=(
+                        f"variant A ({parent1_variant.zygosity.value})"
+                    ),
+                    parent2_genotype=(
+                        f"variant B ({parent2_variant.zygosity.value})"
+                    ),
+                    genotype_probabilities={
+                        "both_variants_inherited": (
+                            evaluation.affected
+                        ),
+                        "exactly_one_variant_inherited": (
+                            evaluation.carrier
+                        ),
+                        "neither_variant_inherited": (
+                            evaluation.unaffected
+                        ),
+                    },
+                    by_offspring_sex={},
+                    affected_probability=evaluation.affected,
+                    carrier_probability=evaluation.carrier,
+                    unaffected_probability=evaluation.unaffected,
+                    clinical_affected_probability=clinical_affected,
+                    transmission_probability=None,
+                    assumptions=list(evaluation.assumptions),
+                    trace=trace,
+                )
+
         parent1_id = _variant_id(parent1_variant) or "NA"
         parent2_id = _variant_id(parent2_variant) or "NA"
 
@@ -966,27 +1311,26 @@ def _build_same_gene_findings(
                     parent1_variant.condition
                     or parent2_variant.condition
                 ),
-                inheritance=(
-                    mode.value
-                    if mode != InheritanceMode.UNKNOWN
-                    else None
-                ),
+                inheritance=inheritance_value,
                 inheritance_source=source,
-                parent1_status=None,
-                parent2_status=None,
+                parent1_status=_compound_het_parent_status(
+                    parent1_variant
+                ),
+                parent2_status=_compound_het_parent_status(
+                    parent2_variant
+                ),
                 parent1_variants=[
                     _to_finding_variant(parent1_variant)
                 ],
                 parent2_variants=[
                     _to_finding_variant(parent2_variant)
                 ],
-                eligibility=FindingEligibility.PENDING_EVALUATION,
-                reason_code=(
-                    EligibilityReason.PENDING_COMPOUND_HET_EVALUATION
-                ),
-                reason=_PENDING_COMPOUND_REASON,
-                calculation=None,
+                eligibility=eligibility,
+                reason_code=reason_code,
+                reason=reason,
+                calculation=calculation,
                 caveats=list(caveats),
+                missing_evidence=list(missing_evidence),
             )
         )
 
@@ -1180,7 +1524,14 @@ def build_findings(
             penetrance,
         )
     )
-    findings.extend(_build_same_gene_findings(comparison))
+    findings.extend(
+        _build_same_gene_findings(
+            comparison,
+            parent1,
+            parent2,
+            penetrance,
+        )
+    )
 
     uncertain_findings, omitted_uncertain = (
         _build_uncertain_findings(

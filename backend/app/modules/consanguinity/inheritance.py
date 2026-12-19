@@ -28,8 +28,6 @@ _INHERITANCE_TEXT_MAP = {
     "xld": InheritanceMode.X_LINKED_DOMINANT,
     "mitochondrial": InheritanceMode.MITOCHONDRIAL,
     "mitochondrial inheritance": InheritanceMode.MITOCHONDRIAL,
-    "maternal": InheritanceMode.MITOCHONDRIAL,
-    "maternal inheritance": InheritanceMode.MITOCHONDRIAL,
 }
 
 

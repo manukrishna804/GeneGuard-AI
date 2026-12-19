@@ -72,6 +72,9 @@ class EligibilityReason(str, Enum):
     OTHER_PARENT_UNCERTAIN_VARIANT = "other_parent_uncertain_variant"
     PENDING_COMPOUND_HET_EVALUATION = "pending_compound_het_evaluation"
     ENGINE_NOT_CALCULABLE = "engine_not_calculable"
+    COMPOUND_HET_CONDITION_MISMATCH = "compound_het_condition_mismatch"
+    COMPOUND_HET_EVIDENCE_MISSING = "compound_het_evidence_missing"
+    PHASE_UNRESOLVED = "phase_unresolved"
 
 
 class VcfSkipReason(str, Enum):
@@ -455,6 +458,10 @@ class RiskFinding(BaseModel):
         default_factory=list
     )
 
+    missing_evidence: List[str] = Field(
+        default_factory=list
+    )
+
 
 class VcfParseSummary(BaseModel):
     """
@@ -498,6 +505,10 @@ class AnnotationSummary(BaseModel):
     not_found: int = 0
 
     failed: int = 0
+
+    annotation_source: Optional[str] = None
+
+    assembly: Optional[str] = None
 
 
 # ============================================================

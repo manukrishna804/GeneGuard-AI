@@ -108,6 +108,8 @@ def _build(
         ("mitochondrial", InheritanceMode.MITOCHONDRIAL),
         ("Mitochondrial Inheritance", InheritanceMode.MITOCHONDRIAL),
         ("mitochondrial myopathy", InheritanceMode.UNKNOWN),
+        ("maternal", InheritanceMode.UNKNOWN),
+        ("maternal inheritance", InheritanceMode.UNKNOWN),
         ("digenic", InheritanceMode.UNKNOWN),
         ("multifactorial", InheritanceMode.UNKNOWN),
         ("not provided", InheritanceMode.UNKNOWN),
@@ -732,30 +734,49 @@ def test_parent_only_carrier_variants_inheritance_disagreement_caveat(
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
-    ("condition1", "condition2", "expected_fragment"),
+    (
+        "condition1",
+        "condition2",
+        "expected_eligibility",
+        "expected_reason_code",
+        "expected_fragment",
+        "expects_missing_condition",
+    ),
     [
         (
             "Cystic fibrosis",
             "Cystic fibrosis",
+            FindingEligibility.ELIGIBLE,
+            EligibilityReason.CALCULATED,
             "compatible conditions",
+            False,
         ),
         (
             "Cystic fibrosis",
             "Hearing loss",
+            FindingEligibility.NOT_CALCULABLE,
+            EligibilityReason.COMPOUND_HET_CONDITION_MISMATCH,
             "different conditions",
+            False,
         ),
         (
             None,
             "Cystic fibrosis",
-            "could not be determined",
+            FindingEligibility.PENDING_EVALUATION,
+            EligibilityReason.COMPOUND_HET_EVIDENCE_MISSING,
+            "condition annotation is missing",
+            True,
         ),
     ],
 )
-def test_same_gene_different_variant_pending_evaluation(
+def test_same_gene_different_variant_condition_evaluation(
     make_variant: Callable[..., GeneticVariant],
     condition1: str | None,
     condition2: str | None,
+    expected_eligibility: FindingEligibility,
+    expected_reason_code: EligibilityReason,
     expected_fragment: str,
+    expects_missing_condition: bool,
 ) -> None:
     parent1_variant = make_variant(
         position=100,
@@ -776,24 +797,329 @@ def test_same_gene_different_variant_pending_evaluation(
         finding.finding_type
         == FindingType.SAME_GENE_DIFFERENT_VARIANT
     )
-    assert (
-        finding.eligibility
-        == FindingEligibility.PENDING_EVALUATION
-    )
-    assert (
-        finding.reason_code
-        == EligibilityReason.PENDING_COMPOUND_HET_EVALUATION
-    )
-    assert finding.reason == (
-        "Potential biallelic/compound-heterozygous scenario. Whether "
-        "the offspring could inherit both variants and be affected "
-        "depends on condition compatibility and evidence that is "
-        "evaluated in a later stage; no probability was calculated."
-    )
-    assert finding.calculation is None
+    assert finding.eligibility == expected_eligibility
+    assert finding.reason_code == expected_reason_code
     assert any(
         expected_fragment in caveat for caveat in finding.caveats
     )
+    if expected_eligibility == FindingEligibility.ELIGIBLE:
+        assert finding.calculation is not None
+        assert finding.inheritance == "autosomal_recessive"
+        assert (
+            finding.calculation.affected_probability
+            == pytest.approx(0.25)
+        )
+        assert (
+            finding.calculation.carrier_probability
+            == pytest.approx(0.50)
+        )
+        assert (
+            finding.calculation.unaffected_probability
+            == pytest.approx(0.25)
+        )
+        assert finding.calculation.transmission_probability is None
+        assert (
+            finding.missing_evidence
+            == [
+                "transcript/MANE-consistent annotation of both variants "
+                "not verified",
+                "confirmation of both variants (and ideally testing a "
+                "clinically affected relative or the other parent) "
+                "recommended",
+            ]
+        )
+        assert finding.parent1_status.startswith("carrier of ")
+        assert finding.parent2_status.startswith("carrier of ")
+    else:
+        assert finding.calculation is None
+        if expects_missing_condition:
+            assert finding.missing_evidence == [
+                "condition/disease association for one or both variants"
+            ]
+        else:
+            assert finding.missing_evidence == []
+
+
+def test_same_gene_homozygous_x_heterozygous_calculation(
+    make_variant: Callable[..., GeneticVariant],
+) -> None:
+    parent1_variant = make_variant(
+        position=100,
+        zygosity=Zygosity.HOMOZYGOUS,
+    )
+    parent2_variant = make_variant(
+        position=200,
+        zygosity=Zygosity.HETEROZYGOUS,
+    )
+    _, findings = _build(
+        _profile("parent1", [parent1_variant]),
+        _profile("parent2", [parent2_variant]),
+    )
+
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.eligibility == FindingEligibility.ELIGIBLE
+    assert finding.reason_code == EligibilityReason.CALCULATED
+    calculation = finding.calculation
+    assert calculation is not None
+    assert calculation.affected_probability == pytest.approx(0.50)
+    assert calculation.carrier_probability == pytest.approx(0.50)
+    assert calculation.unaffected_probability == pytest.approx(0.0)
+    assert calculation.clinical_affected_probability is None
+    assert calculation.transmission_probability is None
+    assert any(
+        "Parent 1 transmission probability for variant A: 1.0"
+        in line
+        for line in calculation.trace
+    )
+    assert any(
+        "Parent 2 transmission probability for variant B: 0.5"
+        in line
+        for line in calculation.trace
+    )
+
+
+def test_same_gene_penetrance_scales_clinical_affected_probability(
+    make_variant: Callable[..., GeneticVariant],
+) -> None:
+    parent1_variant = make_variant(position=100)
+    parent2_variant = make_variant(position=200)
+    _, findings = _build(
+        _profile("parent1", [parent1_variant]),
+        _profile("parent2", [parent2_variant]),
+        penetrance=0.8,
+    )
+
+    assert len(findings) == 1
+    calculation = findings[0].calculation
+    assert calculation is not None
+    assert calculation.affected_probability == pytest.approx(0.25)
+    assert calculation.clinical_affected_probability == pytest.approx(
+        0.25 * 0.8
+    )
+    assert calculation.carrier_probability == pytest.approx(0.50)
+    assert calculation.unaffected_probability == pytest.approx(0.25)
+
+
+@pytest.mark.parametrize(
+    ("inheritance1", "inheritance2", "condition", "expected_code", "fragment"),
+    [
+        (
+            "Autosomal dominant",
+            "Autosomal dominant",
+            "Cystic fibrosis",
+            EligibilityReason.ENGINE_NOT_CALCULABLE,
+            "implemented for autosomal recessive conditions only",
+        ),
+        (
+            "Autosomal recessive",
+            "Autosomal dominant",
+            "Cystic fibrosis",
+            EligibilityReason.ENGINE_NOT_CALCULABLE,
+            "different inheritance models",
+        ),
+        (
+            None,
+            None,
+            None,
+            EligibilityReason.INHERITANCE_UNKNOWN,
+            "could not be determined",
+        ),
+    ],
+)
+def test_same_gene_non_autosomal_recessive_or_unknown_not_calculable(
+    make_variant: Callable[..., GeneticVariant],
+    inheritance1: str | None,
+    inheritance2: str | None,
+    condition: str | None,
+    expected_code: EligibilityReason,
+    fragment: str,
+) -> None:
+    parent1_variant = make_variant(
+        position=100,
+        inheritance=inheritance1,
+        condition=condition,
+    )
+    parent2_variant = make_variant(
+        position=200,
+        inheritance=inheritance2,
+        condition=condition,
+    )
+    _, findings = _build(
+        _profile("parent1", [parent1_variant]),
+        _profile("parent2", [parent2_variant]),
+    )
+
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.eligibility == FindingEligibility.NOT_CALCULABLE
+    assert finding.reason_code == expected_code
+    assert fragment in finding.reason.lower()
+    assert finding.calculation is None
+    if inheritance1 == "Autosomal recessive":
+        assert any(
+            "different inheritance models" in caveat
+            for caveat in finding.caveats
+        )
+
+
+def test_same_gene_invalid_parent_zygosity_not_calculable(
+    make_variant: Callable[..., GeneticVariant],
+) -> None:
+    parent1_variant = make_variant(
+        position=100,
+        zygosity=Zygosity.HEMIZYGOUS,
+    )
+    parent2_variant = make_variant(position=200)
+    _, findings = _build(
+        _profile("parent1", [parent1_variant]),
+        _profile("parent2", [parent2_variant]),
+    )
+
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.eligibility == FindingEligibility.NOT_CALCULABLE
+    assert (
+        finding.reason_code
+        == EligibilityReason.PARENT_GENOTYPE_UNKNOWN
+    )
+    assert "hemizygous" in finding.reason
+    assert finding.calculation is None
+
+
+def test_same_gene_pathogenic_plus_likely_pathogenic_eligible(
+    make_variant: Callable[..., GeneticVariant],
+) -> None:
+    parent1_variant = make_variant(
+        position=100,
+        classification=VariantClassification.PATHOGENIC,
+    )
+    parent2_variant = make_variant(
+        position=200,
+        classification=VariantClassification.LIKELY_PATHOGENIC,
+    )
+    _, findings = _build(
+        _profile("parent1", [parent1_variant]),
+        _profile("parent2", [parent2_variant]),
+    )
+
+    same_gene = [
+        finding
+        for finding in findings
+        if finding.finding_type
+        == FindingType.SAME_GENE_DIFFERENT_VARIANT
+    ]
+    assert len(same_gene) == 1
+    assert same_gene[0].eligibility == FindingEligibility.ELIGIBLE
+    assert same_gene[0].calculation is not None
+
+
+@pytest.mark.parametrize(
+    "classification",
+    [
+        VariantClassification.VUS,
+        VariantClassification.LIKELY_BENIGN,
+        VariantClassification.BENIGN,
+    ],
+)
+def test_same_gene_vus_or_benign_never_creates_pair(
+    make_variant: Callable[..., GeneticVariant],
+    classification: VariantClassification,
+) -> None:
+    parent1_variant = make_variant(position=100)
+    parent2_variant = make_variant(
+        position=200,
+        classification=classification,
+    )
+    _, findings = _build(
+        _profile("parent1", [parent1_variant]),
+        _profile("parent2", [parent2_variant]),
+    )
+
+    assert not any(
+        finding.finding_type
+        == FindingType.SAME_GENE_DIFFERENT_VARIANT
+        for finding in findings
+    )
+
+
+def test_same_gene_known_trans_multiallelic_parent_phase_unresolved(
+    make_variant: Callable[..., GeneticVariant],
+) -> None:
+    parent1_variant_a = make_variant(
+        position=100,
+        reference="G",
+        alternate="A",
+        genotype="1/2",
+        multiallelic_site=True,
+    )
+    parent1_variant_b = make_variant(
+        position=100,
+        reference="G",
+        alternate="C",
+        genotype="1/2",
+        multiallelic_site=True,
+    )
+    parent2_variant = make_variant(position=200)
+    _, findings = _build(
+        _profile(
+            "parent1",
+            [parent1_variant_a, parent1_variant_b],
+        ),
+        _profile("parent2", [parent2_variant]),
+    )
+
+    same_gene = [
+        finding
+        for finding in findings
+        if finding.finding_type
+        == FindingType.SAME_GENE_DIFFERENT_VARIANT
+    ]
+    assert len(same_gene) == 2
+    for finding in same_gene:
+        assert finding.eligibility == FindingEligibility.NOT_CALCULABLE
+        assert finding.reason_code == EligibilityReason.PHASE_UNRESOLVED
+        assert "may be affected or compound heterozygous" in finding.reason
+        assert "clinical review" in finding.reason
+        assert finding.calculation is None
+        assert finding.missing_evidence == []
+
+
+def test_same_gene_multiple_separate_variants_parent_phase_unresolved(
+    make_variant: Callable[..., GeneticVariant],
+) -> None:
+    parent1_variant_a = make_variant(position=100)
+    parent1_variant_b = make_variant(position=150)
+    parent2_variant = make_variant(position=200)
+    _, findings = _build(
+        _profile(
+            "parent1",
+            [parent1_variant_a, parent1_variant_b],
+        ),
+        _profile("parent2", [parent2_variant]),
+    )
+
+    same_gene = [
+        finding
+        for finding in findings
+        if finding.finding_type
+        == FindingType.SAME_GENE_DIFFERENT_VARIANT
+    ]
+    assert len(same_gene) == 2
+    for finding in same_gene:
+        assert finding.eligibility == FindingEligibility.NOT_CALCULABLE
+        assert finding.reason_code == EligibilityReason.PHASE_UNRESOLVED
+        assert "phase (cis versus trans) is unresolved" in finding.reason
+        assert finding.calculation is None
+        assert finding.missing_evidence == [
+            "phase of the parent's variants in this gene "
+            "(cis vs trans)"
+        ]
+        assert any(
+            "phase across the two parents is not required"
+            in caveat
+            for caveat in finding.caveats
+        )
 
 
 # ---------------------------------------------------------------------------

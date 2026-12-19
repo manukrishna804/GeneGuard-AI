@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import contextlib
+import os
+
 from .annotation_provider import AnnotationProvider
 from .assessment_builder import build_assessment_response
 from .clinvar_provider import ClinVarProvider
 from .finding_builder import build_findings
+from .offline_provider import OfflineAnnotationProvider
 from .parent_comparison import compare_parents
 from .schemas import (
     AnnotationSummary,
@@ -15,7 +19,7 @@ from .schemas import (
     VariantClassification,
     VcfParseSummary,
 )
-from .variant_annotation import annotate_variants_with_report
+from .variant_annotation import AnnotationReport, annotate_variants_with_report
 from .vcf_parser import VcfParseOptions, parse_vcf_detailed
 
 
@@ -48,6 +52,24 @@ def _has_negative_genes(genes: list[str] | None) -> bool:
     return any(str(gene).strip() for gene in (genes or []))
 
 
+def _resolve_offline_assembly(
+    detected_build: str,
+    parent_label: str,
+    warnings: list[str],
+) -> str:
+    if detected_build in {"GRCh37", "GRCh38"}:
+        return detected_build
+    default_assembly = (
+        os.environ.get("GENEGUARD_DEFAULT_ASSEMBLY", "").strip()
+        or "GRCh38"
+    )
+    warnings.append(
+        f"Genome build could not be determined for {parent_label}; "
+        f"assuming assembly {default_assembly} for offline annotation."
+    )
+    return default_assembly
+
+
 def assess_offspring_risk_from_vcfs(
     parent1_vcf: str,
     parent2_vcf: str,
@@ -74,10 +96,6 @@ def assess_offspring_risk_from_vcfs(
 
     validated_penetrance = _validate_penetrance(penetrance)
 
-    active_provider = (
-        provider if provider is not None else ClinVarProvider()
-    )
-
     # ---------------------------------------------------------
     # 1. Parse parental VCF files with diagnostics
     # ---------------------------------------------------------
@@ -92,21 +110,133 @@ def assess_offspring_risk_from_vcfs(
     )
 
     # ---------------------------------------------------------
-    # 2. Annotate variants with failure reporting
+    # 2. Resolve annotation provider and annotate variants
     # ---------------------------------------------------------
 
-    parent1_variants, parent1_annotation_report = (
-        annotate_variants_with_report(
-            parent1_result.variants,
-            active_provider,
+    extra_warnings: list[str] = []
+    annotation_source: str
+    assembly1: str | None = None
+    assembly2: str | None = None
+
+    if provider is not None:
+        annotation_source = type(provider).__name__
+        parent1_variants, parent1_annotation_report = (
+            annotate_variants_with_report(
+                parent1_result.variants,
+                provider,
+            )
         )
-    )
-    parent2_variants, parent2_annotation_report = (
-        annotate_variants_with_report(
-            parent2_result.variants,
-            active_provider,
+        parent2_variants, parent2_annotation_report = (
+            annotate_variants_with_report(
+                parent2_result.variants,
+                provider,
+            )
         )
-    )
+    else:
+        reference_index_path = os.environ.get(
+            "GENEGUARD_REFERENCE_INDEX",
+            "",
+        ).strip()
+        if reference_index_path:
+            annotation_source = "offline_reference_index"
+            assembly1 = _resolve_offline_assembly(
+                parent1_result.genome_build,
+                "parent1",
+                extra_warnings,
+            )
+            assembly2 = _resolve_offline_assembly(
+                parent2_result.genome_build,
+                "parent2",
+                extra_warnings,
+            )
+            try:
+                with contextlib.ExitStack() as stack:
+                    parent1_provider = stack.enter_context(
+                        OfflineAnnotationProvider(
+                            reference_index_path,
+                            assembly1,
+                        )
+                    )
+                    parent2_provider = stack.enter_context(
+                        OfflineAnnotationProvider(
+                            reference_index_path,
+                            assembly2,
+                        )
+                    )
+                    parent1_variants, parent1_annotation_report = (
+                        annotate_variants_with_report(
+                            parent1_result.variants,
+                            parent1_provider,
+                        )
+                    )
+                    parent2_variants, parent2_annotation_report = (
+                        annotate_variants_with_report(
+                            parent2_result.variants,
+                            parent2_provider,
+                        )
+                    )
+            except Exception as exc:  # noqa: BLE001 - non-fatal provider setup
+                message = f"{type(exc).__name__}: {exc}"
+                extra_warnings.append(
+                    "Offline annotation provider could not be opened: "
+                    f"{message}"
+                )
+                parent1_variants = list(parent1_result.variants)
+                parent2_variants = list(parent2_result.variants)
+                parent1_annotation_report = AnnotationReport(
+                    total=len(parent1_variants),
+                    failed=len(parent1_variants),
+                    failure_messages=(
+                        [message] if parent1_variants else []
+                    ),
+                )
+                parent2_annotation_report = AnnotationReport(
+                    total=len(parent2_variants),
+                    failed=len(parent2_variants),
+                    failure_messages=(
+                        [message] if parent2_variants else []
+                    ),
+                )
+        elif (
+            os.environ.get(
+                "GENEGUARD_ALLOW_LIVE_CLINVAR",
+                "",
+            ).strip()
+            == "1"
+        ):
+            annotation_source = "live_clinvar"
+            live_provider = ClinVarProvider()
+            extra_warnings.append(
+                "Live ClinVar lookup enabled; live lookup matching is "
+                "unverified."
+            )
+            parent1_variants, parent1_annotation_report = (
+                annotate_variants_with_report(
+                    parent1_result.variants,
+                    live_provider,
+                )
+            )
+            parent2_variants, parent2_annotation_report = (
+                annotate_variants_with_report(
+                    parent2_result.variants,
+                    live_provider,
+                )
+            )
+        else:
+            annotation_source = "none"
+            parent1_variants = list(parent1_result.variants)
+            parent2_variants = list(parent2_result.variants)
+            parent1_annotation_report = AnnotationReport(
+                total=len(parent1_variants)
+            )
+            parent2_annotation_report = AnnotationReport(
+                total=len(parent2_variants)
+            )
+            extra_warnings.append(
+                "No annotation source configured "
+                "(set GENEGUARD_REFERENCE_INDEX); all variants are "
+                "unclassified and no risk could be calculated."
+            )
 
     # ---------------------------------------------------------
     # 3. Build parent profiles
@@ -191,6 +321,8 @@ def assess_offspring_risk_from_vcfs(
             annotated=parent1_annotation_report.annotated,
             not_found=parent1_annotation_report.not_found,
             failed=parent1_annotation_report.failed,
+            annotation_source=annotation_source,
+            assembly=assembly1,
         ),
         AnnotationSummary(
             parent="parent2",
@@ -198,10 +330,11 @@ def assess_offspring_risk_from_vcfs(
             annotated=parent2_annotation_report.annotated,
             not_found=parent2_annotation_report.not_found,
             failed=parent2_annotation_report.failed,
+            annotation_source=annotation_source,
+            assembly=assembly2,
         ),
     ]
 
-    extra_warnings: list[str] = []
     for parent_label, report in (
         ("parent1", parent1_annotation_report),
         ("parent2", parent2_annotation_report),

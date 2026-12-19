@@ -29,6 +29,10 @@ import app.modules.consanguinity.service as service_module
 from app.modules.consanguinity.service import (
     assess_offspring_risk_from_vcfs,
 )
+from app.modules.consanguinity.tests.synthetic_reference import (
+    build_synthetic_index,
+    clinvar_row,
+)
 
 CFTR = ("7", 117199644, "G", "A")
 CFTR_2 = ("7", 117199700, "C", "T")
@@ -69,6 +73,7 @@ def _annotation(
     condition: str | None = "Cystic fibrosis",
     inheritance: str | None = "Autosomal recessive",
     evidence_sources: list[str] | None = None,
+    variant_name: str | None = None,
 ) -> dict:
     fields: dict = {
         "classification": classification,
@@ -80,6 +85,8 @@ def _annotation(
             else ["ClinVar"]
         ),
     }
+    if variant_name is not None:
+        fields["variant_name"] = variant_name
     return fields
 
 
@@ -669,7 +676,185 @@ def test_service_mitochondrial_shared_transmission_only_no_risk_entry(
 # ---------------------------------------------------------------------------
 
 
-def test_service_same_gene_different_variants_pending_and_candidate_string(
+def test_service_same_gene_different_variants_eligible_and_candidate_string(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+) -> None:
+    p1 = write_vcf(tmp_path / "p1.vcf", [_row()])
+    p2 = write_vcf(
+        tmp_path / "p2.vcf",
+        [_row(pos=CFTR_2[1], ref=CFTR_2[2], alt=CFTR_2[3])],
+    )
+    provider = fake_provider_cls(
+        {
+            CFTR: _annotation(
+                evidence_sources=["ClinVar", "FakeProviderDB"],
+                variant_name="NM_000492.4:c.1521_1523del",
+            ),
+            CFTR_2: _annotation(
+                classification=VariantClassification.LIKELY_PATHOGENIC,
+                evidence_sources=["ClinVar", "LOVD"],
+                variant_name="NM_000492.4:c.3456_3457insT",
+            ),
+        }
+    )
+
+    response = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+    )
+
+    findings = [
+        finding
+        for finding in response.findings
+        if finding.finding_type
+        == FindingType.SAME_GENE_DIFFERENT_VARIANT
+    ]
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.eligibility == FindingEligibility.ELIGIBLE
+    assert finding.reason_code == EligibilityReason.CALCULATED
+    assert finding.inheritance == "autosomal_recessive"
+    assert finding.calculation is not None
+    assert finding.calculation.affected_probability == pytest.approx(0.25)
+    assert finding.calculation.carrier_probability == pytest.approx(0.50)
+    assert finding.calculation.unaffected_probability == pytest.approx(0.25)
+    assert finding.calculation.transmission_probability is None
+    assert finding.calculation.clinical_affected_probability is None
+    assert finding.missing_evidence == [
+        "transcript/MANE-consistent annotation of both variants not "
+        "verified",
+        "confirmation of both variants (and ideally testing a "
+        "clinically affected relative or the other parent) recommended",
+    ]
+    assert any(
+        "Parent 1 transmission probability" in line
+        and "0.5" in line
+        for line in finding.calculation.trace
+    )
+    assert any(
+        "Parent 2 transmission probability" in line
+        and "0.5" in line
+        for line in finding.calculation.trace
+    )
+
+    assert response.shared_risk_count == 1
+    assert len(response.risks) == 1
+    risk = response.risks[0]
+    assert risk.finding_id == finding.finding_id
+    assert risk.finding_id.startswith(
+        "same_gene_different_variant:CFTR:"
+    )
+    assert risk.gene == "CFTR"
+    assert risk.condition == "Cystic fibrosis"
+    assert risk.inheritance == "autosomal_recessive"
+    assert risk.parent1_status == (
+        "carrier of NM_000492.4:c.1521_1523del"
+    )
+    assert risk.parent2_status == (
+        "carrier of NM_000492.4:c.3456_3457insT"
+    )
+    assert risk.affected_probability == pytest.approx(0.25)
+    assert risk.carrier_probability == pytest.approx(0.50)
+    assert risk.unaffected_probability == pytest.approx(0.25)
+    assert risk.evidence_sources == [
+        "ClinVar",
+        "FakeProviderDB",
+        "LOVD",
+    ]
+    assert (
+        "transcript/MANE-consistent annotation of both variants not "
+        "verified"
+    ) in risk.explanation
+    assert (
+        "confirmation of both variants (and ideally testing a "
+        "clinically affected relative or the other parent) recommended"
+    ) in risk.explanation
+    assert response.interventions
+    assert response.interventions[0].condition == "Cystic fibrosis"
+
+    assert len(response.compound_heterozygous_candidates) == 1
+    assert (
+        "Potential compound-heterozygous candidate; phase and clinical "
+        "evidence require further evaluation."
+    ) in response.compound_heterozygous_candidates[0]
+
+    assert any(
+        "Compound-heterozygous risk calculations rely on "
+        "transcript/MANE-consistent annotation" in limitation
+        for limitation in response.limitations
+    )
+    assert not any(
+        "same-gene variant pairs remain unresolved" in limitation
+        for limitation in response.limitations
+    )
+
+    # Deterministic output and unique finding ids.
+    second = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+    )
+    assert second.model_dump() == response.model_dump()
+    ids = [item.finding_id for item in response.findings]
+    assert len(ids) == len(set(ids))
+
+    # Service response still serializes with legacy and additive fields.
+    payload = json.loads(response.model_dump_json())
+    assert payload["shared_risk_count"] == 1
+    assert payload["risks"][0]["affected_probability"] == pytest.approx(0.25)
+    assert payload["risks"][0]["finding_id"] == finding.finding_id
+    assert payload["compound_heterozygous_candidates"]
+    assert payload["findings"][0]["missing_evidence"] == (
+        finding.missing_evidence
+    )
+
+
+def test_service_same_gene_homozygous_x_heterozygous_risk(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+) -> None:
+    p1 = write_vcf(
+        tmp_path / "p1.vcf",
+        [_row(gt="1/1", info="GENE=CFTR")],
+    )
+    p2 = write_vcf(
+        tmp_path / "p2.vcf",
+        [
+            _row(
+                pos=CFTR_2[1],
+                ref=CFTR_2[2],
+                alt=CFTR_2[3],
+                info="GENE=CFTR",
+            )
+        ],
+    )
+    provider = fake_provider_cls(
+        {
+            CFTR: _annotation(),
+            CFTR_2: _annotation(),
+        }
+    )
+
+    response = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+    )
+
+    assert len(response.risks) == 1
+    risk = response.risks[0]
+    assert risk.affected_probability == pytest.approx(0.50)
+    assert risk.carrier_probability == pytest.approx(0.50)
+    assert risk.unaffected_probability == pytest.approx(0.0)
+    assert response.interventions
+    assert response.shared_risk_count == 1
+
+
+def test_service_same_gene_condition_mismatch_not_calculable(
     tmp_path: Path,
     write_vcf: Callable[..., Path],
     fake_provider_cls,
@@ -682,9 +867,7 @@ def test_service_same_gene_different_variants_pending_and_candidate_string(
     provider = fake_provider_cls(
         {
             CFTR: _annotation(),
-            CFTR_2: _annotation(
-                classification=VariantClassification.LIKELY_PATHOGENIC,
-            ),
+            CFTR_2: _annotation(condition="Hearing loss"),
         }
     )
 
@@ -695,25 +878,232 @@ def test_service_same_gene_different_variants_pending_and_candidate_string(
     )
 
     assert response.risks == []
-    findings = [
+    assert response.shared_risk_count == 0
+    assert response.interventions == []
+    finding = response.findings[0]
+    assert finding.eligibility == FindingEligibility.NOT_CALCULABLE
+    assert (
+        finding.reason_code
+        == EligibilityReason.COMPOUND_HET_CONDITION_MISMATCH
+    )
+    assert finding.calculation is None
+    assert finding.missing_evidence == []
+    assert len(response.compound_heterozygous_candidates) == 1
+    assert (
+        "Potential compound-heterozygous candidate; phase and clinical "
+        "evidence require further evaluation."
+    ) in response.compound_heterozygous_candidates[0]
+    assert any(
+        "same-gene variant pairs remain unresolved" in limitation
+        for limitation in response.limitations
+    )
+    assert not any(
+        "Compound-heterozygous risk calculations rely on "
+        "transcript/MANE-consistent annotation" in limitation
+        for limitation in response.limitations
+    )
+
+
+def test_service_same_gene_missing_condition_pending_evidence(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+) -> None:
+    p1 = write_vcf(tmp_path / "p1.vcf", [_row()])
+    p2 = write_vcf(
+        tmp_path / "p2.vcf",
+        [_row(pos=CFTR_2[1], ref=CFTR_2[2], alt=CFTR_2[3])],
+    )
+    provider = fake_provider_cls(
+        {
+            CFTR: _annotation(),
+            CFTR_2: _annotation(condition=None),
+        }
+    )
+
+    response = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+    )
+
+    assert response.risks == []
+    assert response.interventions == []
+    finding = response.findings[0]
+    assert finding.eligibility == FindingEligibility.PENDING_EVALUATION
+    assert (
+        finding.reason_code
+        == EligibilityReason.COMPOUND_HET_EVIDENCE_MISSING
+    )
+    assert finding.calculation is None
+    assert finding.missing_evidence == [
+        "condition/disease association for one or both variants"
+    ]
+    assert len(response.compound_heterozygous_candidates) == 1
+    assert any(
+        "same-gene variant pairs remain unresolved" in limitation
+        for limitation in response.limitations
+    )
+
+
+def test_service_same_gene_dominant_inheritance_not_calculable(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+) -> None:
+    p1 = write_vcf(tmp_path / "p1.vcf", [_row()])
+    p2 = write_vcf(
+        tmp_path / "p2.vcf",
+        [_row(pos=CFTR_2[1], ref=CFTR_2[2], alt=CFTR_2[3])],
+    )
+    provider = fake_provider_cls(
+        {
+            CFTR: _annotation(inheritance="Autosomal dominant"),
+            CFTR_2: _annotation(inheritance="Autosomal dominant"),
+        }
+    )
+
+    response = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+    )
+
+    assert response.risks == []
+    assert response.interventions == []
+    finding = response.findings[0]
+    assert finding.eligibility == FindingEligibility.NOT_CALCULABLE
+    assert (
+        finding.reason_code == EligibilityReason.ENGINE_NOT_CALCULABLE
+    )
+    assert "autosomal recessive conditions only" in finding.reason
+    assert response.compound_heterozygous_candidates
+
+
+def test_service_same_gene_known_trans_multiallelic_parent_phase(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+) -> None:
+    p1 = write_vcf(
+        tmp_path / "p1.vcf",
+        [
+            _row(
+                pos=100,
+                ref="G",
+                alt="A,C",
+                gt="1/2",
+                info="GENE=CFTR",
+            )
+        ],
+    )
+    p2 = write_vcf(
+        tmp_path / "p2.vcf",
+        [
+            _row(
+                pos=200,
+                ref="C",
+                alt="T",
+                gt="0/1",
+                info="GENE=CFTR",
+            )
+        ],
+    )
+    provider = fake_provider_cls(
+        {
+            ("7", 100, "G", "A"): _annotation(),
+            ("7", 100, "G", "C"): _annotation(),
+            ("7", 200, "C", "T"): _annotation(),
+        }
+    )
+
+    response = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+    )
+
+    same_gene = [
         finding
         for finding in response.findings
         if finding.finding_type
         == FindingType.SAME_GENE_DIFFERENT_VARIANT
     ]
-    assert len(findings) == 1
-    finding = findings[0]
-    assert finding.eligibility == FindingEligibility.PENDING_EVALUATION
-    assert (
-        finding.reason_code
-        == EligibilityReason.PENDING_COMPOUND_HET_EVALUATION
+    assert len(same_gene) == 2
+    for finding in same_gene:
+        assert finding.eligibility == FindingEligibility.NOT_CALCULABLE
+        assert finding.reason_code == EligibilityReason.PHASE_UNRESOLVED
+        assert "may be affected or compound heterozygous" in finding.reason
+        assert "clinical review" in finding.reason
+        assert finding.missing_evidence == []
+        assert finding.calculation is None
+    assert response.risks == []
+    assert response.interventions == []
+    assert len(response.compound_heterozygous_candidates) == 2
+    assert any(
+        "same-gene variant pairs remain unresolved" in limitation
+        for limitation in response.limitations
     )
-    assert finding.calculation is None
-    assert len(response.compound_heterozygous_candidates) == 1
-    assert (
-        "Potential compound-heterozygous candidate; phase and clinical "
-        "evidence require further evaluation."
-        in response.compound_heterozygous_candidates[0]
+
+
+def test_service_same_gene_two_parental_records_phase_unresolved(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+) -> None:
+    p1 = write_vcf(
+        tmp_path / "p1.vcf",
+        [
+            _row(pos=100, info="GENE=CFTR"),
+            _row(pos=150, ref="G", alt="T", info="GENE=CFTR"),
+        ],
+    )
+    p2 = write_vcf(
+        tmp_path / "p2.vcf",
+        [
+            _row(
+                pos=200,
+                ref="C",
+                alt="T",
+                info="GENE=CFTR",
+            )
+        ],
+    )
+    provider = fake_provider_cls(
+        {
+            ("7", 100, "G", "A"): _annotation(),
+            ("7", 150, "G", "T"): _annotation(),
+            ("7", 200, "C", "T"): _annotation(),
+        }
+    )
+
+    response = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+    )
+
+    same_gene = [
+        finding
+        for finding in response.findings
+        if finding.finding_type
+        == FindingType.SAME_GENE_DIFFERENT_VARIANT
+    ]
+    assert len(same_gene) == 2
+    for finding in same_gene:
+        assert finding.eligibility == FindingEligibility.NOT_CALCULABLE
+        assert finding.reason_code == EligibilityReason.PHASE_UNRESOLVED
+        assert finding.missing_evidence == [
+            "phase of the parent's variants in this gene "
+            "(cis vs trans)"
+        ]
+        assert finding.calculation is None
+    assert response.risks == []
+    assert response.interventions == []
+    assert len(response.compound_heterozygous_candidates) == 2
+    assert any(
+        "same-gene variant pairs remain unresolved" in limitation
+        for limitation in response.limitations
     )
 
 
@@ -866,6 +1256,8 @@ def test_service_default_provider_is_constructed_and_monkeypatchable(
         created.append(provider)
         return provider
 
+    monkeypatch.delenv("GENEGUARD_REFERENCE_INDEX", raising=False)
+    monkeypatch.setenv("GENEGUARD_ALLOW_LIVE_CLINVAR", "1")
     monkeypatch.setattr(
         service_module,
         "ClinVarProvider",
@@ -876,6 +1268,13 @@ def test_service_default_provider_is_constructed_and_monkeypatchable(
 
     assert response.shared_risk_count == 1
     assert created and created[0].calls == 2
+    assert response.annotation_summaries[0].annotation_source == (
+        "live_clinvar"
+    )
+    assert any(
+        "live lookup matching is unverified" in warning
+        for warning in response.warnings
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1213,6 +1612,8 @@ def test_service_legacy_four_positional_arguments_still_work(
     row = _row()
     p1 = write_vcf(tmp_path / "p1.vcf", [row])
     p2 = write_vcf(tmp_path / "p2.vcf", [row])
+    monkeypatch.delenv("GENEGUARD_REFERENCE_INDEX", raising=False)
+    monkeypatch.setenv("GENEGUARD_ALLOW_LIVE_CLINVAR", "1")
     monkeypatch.setattr(
         service_module,
         "ClinVarProvider",
@@ -1329,6 +1730,8 @@ def test_api_smoke_assess_vcf_router_only(
     row = _row()
     p1 = write_vcf(tmp_path / "p1.vcf", [row])
     p2 = write_vcf(tmp_path / "p2.vcf", [row])
+    monkeypatch.delenv("GENEGUARD_REFERENCE_INDEX", raising=False)
+    monkeypatch.setenv("GENEGUARD_ALLOW_LIVE_CLINVAR", "1")
     monkeypatch.setattr(
         service_module,
         "ClinVarProvider",
@@ -1385,3 +1788,370 @@ def test_api_smoke_assess_vcf_router_only(
     assert isinstance(payload["warnings"], list)
     assert payload["unclassified_variant_count"] == 0
     assert payload["parent_comparison_counts"]["shared_variants"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 20. Step 6: offline annotation reference index and provider selection
+# ---------------------------------------------------------------------------
+
+# All values below are synthetic test data, not curated annotations.
+SERVICE_SYNTHETIC_POS = 424242
+
+
+def _service_synthetic_row(**overrides: object) -> dict[str, str]:
+    values: dict[str, object] = {
+        "Chromosome": "7",
+        "PositionVCF": str(SERVICE_SYNTHETIC_POS),
+        "ReferenceAlleleVCF": "G",
+        "AlternateAlleleVCF": "A",
+        "GeneSymbol": "CFTR",
+        "ClinicalSignificance": "Pathogenic",
+        "PhenotypeList": "Synthetic condition",
+        "PhenotypeIDS": "Orphanet:558",
+        "Assembly": "GRCh38",
+        "VariationID": "5001",
+        "ReviewStatus": "practice guideline",
+        "LastEvaluated": "2024-01-01",
+    }
+    values.update(overrides)
+    return clinvar_row(**values)
+
+
+def _build_offline_service_index(
+    tmp_path: Path,
+    rows: list[dict[str, str]] | None = None,
+    *,
+    index_name: str = "service_reference.sqlite",
+    gene_disorders: list[dict] | None = None,
+    inheritance_disorders: list[dict] | None = None,
+    namespace: str | None = None,
+):
+    if gene_disorders is None:
+        gene_disorders = [
+            {
+                "orpha_code": "558",
+                "associations": [
+                    {
+                        "type": "Disease-causing germline mutation(s) in",
+                        "symbols": ["CFTR"],
+                    }
+                ],
+            }
+        ]
+    if inheritance_disorders is None:
+        inheritance_disorders = [
+            {
+                "orpha_code": "558",
+                "inheritance": ["Autosomal recessive"],
+            }
+        ]
+    return build_synthetic_index(
+        tmp_path,
+        rows if rows is not None else [_service_synthetic_row()],
+        gene_disorders=gene_disorders,
+        inheritance_disorders=inheritance_disorders,
+        index_name=index_name,
+        namespace=namespace,
+    )
+
+
+def test_service_offline_reference_index_produces_eligible_finding(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    index = _build_offline_service_index(tmp_path)
+    row = _row(
+        pos=SERVICE_SYNTHETIC_POS,
+        ref="G",
+        alt="A",
+    )
+    p1 = write_vcf(tmp_path / "p1.vcf", [row], reference="GRCh38")
+    p2 = write_vcf(tmp_path / "p2.vcf", [row], reference="GRCh38")
+    monkeypatch.setenv(
+        "GENEGUARD_REFERENCE_INDEX",
+        str(index.index_path),
+    )
+    # Offline index selection must take precedence over live ClinVar.
+    monkeypatch.setenv("GENEGUARD_ALLOW_LIVE_CLINVAR", "1")
+    monkeypatch.setattr(
+        service_module,
+        "ClinVarProvider",
+        lambda: (_ for _ in ()).throw(
+            AssertionError("live ClinVar provider must not be constructed")
+        ),
+    )
+
+    response = assess_offspring_risk_from_vcfs(str(p1), str(p2))
+
+    assert response.status == "completed"
+    assert response.shared_risk_count == 1
+    assert len(response.risks) == 1
+    risk = response.risks[0]
+    assert risk.gene == "CFTR"
+    assert risk.condition == "Synthetic condition"
+    assert risk.inheritance == "autosomal_recessive"
+    assert risk.affected_probability == pytest.approx(0.25)
+    assert risk.evidence_sources
+    assert risk.evidence_sources[0].startswith(
+        "ClinVar variant_summary: synthetic_variant_summary.tsv "
+        "(indexed "
+    )
+    assert any(
+        "synthetic_variant_summary.tsv" in source
+        for source in risk.evidence_sources
+    )
+
+    assert len(response.findings) == 1
+    finding = response.findings[0]
+    assert finding.eligibility == FindingEligibility.ELIGIBLE
+    assert finding.reason_code == EligibilityReason.CALCULATED
+    assert finding.inheritance_source == INHERITANCE_SOURCE_VARIANT
+    assert finding.inheritance == "autosomal_recessive"
+
+    for summary in response.annotation_summaries:
+        assert summary.annotation_source == "offline_reference_index"
+        assert summary.assembly == "GRCh38"
+        assert summary.variants_total == 1
+        assert summary.annotated == 1
+        assert summary.not_found == 0
+        assert summary.failed == 0
+    assert not any(
+        "live lookup matching is unverified" in warning
+        for warning in response.warnings
+    )
+
+
+@pytest.mark.parametrize(
+    ("default_assembly", "expected_assembly"),
+    [
+        (None, "GRCh38"),
+        ("GRCh37", "GRCh37"),
+    ],
+)
+def test_service_offline_index_assumes_assembly_for_unknown_build(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    default_assembly: str | None,
+    expected_assembly: str,
+) -> None:
+    index = _build_offline_service_index(
+        tmp_path,
+        [_service_synthetic_row(Assembly=expected_assembly)],
+        index_name=f"unknown_build_{expected_assembly}.sqlite",
+    )
+    row = _row(
+        pos=SERVICE_SYNTHETIC_POS,
+        ref="G",
+        alt="A",
+    )
+    p1 = write_vcf(tmp_path / "p1.vcf", [row], reference=None)
+    p2 = write_vcf(tmp_path / "p2.vcf", [row], reference=None)
+    monkeypatch.setenv(
+        "GENEGUARD_REFERENCE_INDEX",
+        str(index.index_path),
+    )
+    monkeypatch.delenv("GENEGUARD_ALLOW_LIVE_CLINVAR", raising=False)
+    if default_assembly is None:
+        monkeypatch.delenv(
+            "GENEGUARD_DEFAULT_ASSEMBLY",
+            raising=False,
+        )
+    else:
+        monkeypatch.setenv(
+            "GENEGUARD_DEFAULT_ASSEMBLY",
+            default_assembly,
+        )
+
+    response = assess_offspring_risk_from_vcfs(str(p1), str(p2))
+
+    assert response.status == "completed"
+    for summary in response.annotation_summaries:
+        assert summary.annotation_source == "offline_reference_index"
+        assert summary.assembly == expected_assembly
+        assert summary.annotated == 1
+        assert summary.failed == 0
+    for parent_label in ("parent1", "parent2"):
+        assert (
+            f"Genome build could not be determined for {parent_label}; "
+            f"assuming assembly {expected_assembly} for offline annotation."
+            in response.warnings
+        )
+
+
+def test_service_no_annotation_source_leaves_variants_unclassified(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row = _row()
+    p1 = write_vcf(tmp_path / "p1.vcf", [row])
+    p2 = write_vcf(tmp_path / "p2.vcf", [row])
+    monkeypatch.delenv("GENEGUARD_REFERENCE_INDEX", raising=False)
+    monkeypatch.delenv("GENEGUARD_ALLOW_LIVE_CLINVAR", raising=False)
+    monkeypatch.setattr(
+        service_module,
+        "ClinVarProvider",
+        lambda: (_ for _ in ()).throw(
+            AssertionError("live ClinVar provider must not be constructed")
+        ),
+    )
+
+    response = assess_offspring_risk_from_vcfs(str(p1), str(p2))
+
+    assert response.status == "completed"
+    expected_warning = (
+        "No annotation source configured (set "
+        "GENEGUARD_REFERENCE_INDEX); all variants are unclassified and "
+        "no risk could be calculated."
+    )
+    assert expected_warning in response.warnings
+    assert response.risks == []
+    assert response.shared_risk_count == 0
+    assert response.unclassified_variant_count == 2
+    for summary in response.annotation_summaries:
+        assert summary.annotation_source == "none"
+        assert summary.assembly is None
+        assert summary.variants_total == 1
+        assert summary.annotated == 0
+        assert summary.not_found == 0
+        assert summary.failed == 0
+
+
+def test_service_explicit_provider_takes_precedence_over_environment(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    fake_provider_cls,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row = _row()
+    p1 = write_vcf(tmp_path / "p1.vcf", [row])
+    p2 = write_vcf(tmp_path / "p2.vcf", [row])
+    monkeypatch.setenv(
+        "GENEGUARD_REFERENCE_INDEX",
+        str(tmp_path / "does_not_exist.sqlite"),
+    )
+    monkeypatch.setenv("GENEGUARD_ALLOW_LIVE_CLINVAR", "1")
+    monkeypatch.setattr(
+        service_module,
+        "ClinVarProvider",
+        lambda: (_ for _ in ()).throw(
+            AssertionError("live ClinVar provider must not be constructed")
+        ),
+    )
+    provider = fake_provider_cls({CFTR: _annotation()})
+
+    response = assess_offspring_risk_from_vcfs(
+        str(p1),
+        str(p2),
+        provider=provider,
+    )
+
+    assert response.status == "completed"
+    assert response.shared_risk_count == 1
+    assert provider.calls == 2
+    for summary in response.annotation_summaries:
+        assert summary.annotation_source == "FakeProvider"
+        assert summary.assembly is None
+        assert summary.annotated == 1
+        assert summary.failed == 0
+    assert not any(
+        "No annotation source configured" in warning
+        for warning in response.warnings
+    )
+    assert not any(
+        "Offline annotation provider" in warning
+        for warning in response.warnings
+    )
+    assert not any(
+        "live lookup matching is unverified" in warning
+        for warning in response.warnings
+    )
+
+
+def test_service_parents_query_their_own_detected_assembly(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    index = _build_offline_service_index(
+        tmp_path,
+        [_service_synthetic_row(Assembly="GRCh37")],
+        index_name="assembly_query.sqlite",
+    )
+    row = _row(
+        pos=SERVICE_SYNTHETIC_POS,
+        ref="G",
+        alt="A",
+    )
+    p1 = write_vcf(tmp_path / "p1.vcf", [row], reference="GRCh38")
+    p2 = write_vcf(tmp_path / "p2.vcf", [row], reference="GRCh37")
+    monkeypatch.setenv(
+        "GENEGUARD_REFERENCE_INDEX",
+        str(index.index_path),
+    )
+    monkeypatch.delenv("GENEGUARD_ALLOW_LIVE_CLINVAR", raising=False)
+
+    real_provider = service_module.OfflineAnnotationProvider
+    recorded_assemblies: list[str] = []
+
+    class RecordingProvider(real_provider):
+        def __init__(self, path, assembly):
+            recorded_assemblies.append(assembly)
+            super().__init__(path, assembly)
+
+    monkeypatch.setattr(
+        service_module,
+        "OfflineAnnotationProvider",
+        RecordingProvider,
+    )
+
+    response = assess_offspring_risk_from_vcfs(str(p1), str(p2))
+
+    assert recorded_assemblies == ["GRCh38", "GRCh37"]
+    assert response.annotation_summaries[0].assembly == "GRCh38"
+    assert response.annotation_summaries[0].annotated == 0
+    assert response.annotation_summaries[0].not_found == 1
+    assert response.annotation_summaries[1].assembly == "GRCh37"
+    assert response.annotation_summaries[1].annotated == 1
+    assert response.annotation_summaries[1].not_found == 0
+    assert response.unclassified_variant_count == 1
+    assert response.risks == []
+
+
+def test_service_offline_provider_setup_failure_is_non_fatal(
+    tmp_path: Path,
+    write_vcf: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row = _row()
+    p1 = write_vcf(tmp_path / "p1.vcf", [row])
+    p2 = write_vcf(tmp_path / "p2.vcf", [row])
+    monkeypatch.setenv(
+        "GENEGUARD_REFERENCE_INDEX",
+        str(tmp_path / "missing_reference.sqlite"),
+    )
+    monkeypatch.delenv("GENEGUARD_ALLOW_LIVE_CLINVAR", raising=False)
+
+    response = assess_offspring_risk_from_vcfs(str(p1), str(p2))
+
+    assert response.status == "completed"
+    assert any(
+        warning.startswith(
+            "Offline annotation provider could not be opened: "
+            "FileNotFoundError:"
+        )
+        for warning in response.warnings
+    )
+    assert response.risks == []
+    assert response.unclassified_variant_count == 2
+    for summary in response.annotation_summaries:
+        assert summary.annotation_source == "offline_reference_index"
+        assert summary.variants_total == 1
+        assert summary.annotated == 0
+        assert summary.failed == 1
+    assert any(
+        "Annotation failed for one or more variants" in limitation
+        for limitation in response.limitations
+    )
