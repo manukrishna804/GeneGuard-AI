@@ -825,6 +825,8 @@ def parse_vcf_detailed(
 
 def parse_vcf(file_path: str | Path) -> List[GeneticVariant]:
     """
+    Deprecated: use parse_vcf_detailed() instead.
+
     Backward-compatible wrapper returning only parsed variants.
 
     Use parse_vcf_detailed() for skip reasons, warnings, sample selection,

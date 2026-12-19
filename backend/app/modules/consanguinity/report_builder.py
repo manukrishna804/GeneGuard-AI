@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+import os
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -1616,15 +1617,8 @@ def _render_limitations_content(
 
 
 def _resolve_tool_version() -> str | None:
-    try:
-        from app.core.config import settings
-    except Exception:
-        return None
-    for attribute in ("PROJECT_VERSION", "VERSION", "version"):
-        value = getattr(settings, attribute, None)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return None
+    value = os.environ.get("PROJECT_VERSION", "").strip()
+    return value or "1.0.0"
 
 
 def _collect_footer_sources(

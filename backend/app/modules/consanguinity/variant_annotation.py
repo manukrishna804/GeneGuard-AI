@@ -34,6 +34,8 @@ def annotate_variants(
     provider: AnnotationProvider,
 ) -> List[GeneticVariant]:
     """
+    Deprecated: use annotate_variants_with_report() instead.
+
     Annotate a list of variants using the supplied annotation provider.
 
     Variants for which the provider has no annotation are kept unchanged.

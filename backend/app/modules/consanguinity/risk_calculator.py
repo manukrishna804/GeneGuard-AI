@@ -95,7 +95,9 @@ def calculate_shared_variant_risks(
     penetrance: float | None = None,
 ) -> List[VariantRiskResult]:
     """
-    Deprecated: the Module 4 service pipeline now builds findings with
+    Deprecated: use finding_builder.build_findings() instead.
+
+    The Module 4 service pipeline now builds findings with
     ``finding_builder.build_findings`` instead of calling this function.
     Retained for backward compatibility.
 

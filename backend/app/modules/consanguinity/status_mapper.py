@@ -146,7 +146,9 @@ def genotype_label(
 
 def zygosity_to_ar_status(zygosity: Zygosity) -> CarrierStatus:
     """
-    Deprecated: retained for backward compatibility.
+    Deprecated: use zygosity_to_genotype() instead.
+
+    Retained for backward compatibility.
 
     Map zygosity to a simplified carrier status for an
     autosomal-recessive variant. Use zygosity_to_genotype instead.
