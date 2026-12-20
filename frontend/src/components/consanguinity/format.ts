@@ -95,59 +95,118 @@ export const SCENARIO_LABELS: Record<BayesianScenario, string> = {
   relationship_prior: 'Relationship-based prior',
 };
 
-const FINDING_TYPE_LABELS: Record<FindingType, string> = {
-  shared_variant: 'Shared parental variant',
-  parent_only: 'Variant in one parent only',
-  same_gene_different_variant: 'Compound heterozygous pair',
-  uncertain_variant: 'Uncertain variant',
-  unassigned_variant: 'Unassigned variant',
-};
-
-export function findingTypeLabel(type: FindingType): string {
-  return FINDING_TYPE_LABELS[type] ?? 'Finding';
-}
-
-const CLASSIFICATION_LABELS: Record<VariantClassification, string> = {
-  pathogenic: 'Pathogenic',
-  likely_pathogenic: 'Likely pathogenic',
-  vus: 'Variant of uncertain significance',
-  likely_benign: 'Likely benign',
-  benign: 'Benign',
-  unknown: 'Unclassified',
-};
-
-const ZYGOSITY_LABELS: Record<Zygosity, string> = {
-  homozygous: 'Homozygous',
-  heterozygous: 'Heterozygous',
-  hemizygous: 'Hemizygous',
-  unknown: 'Unknown',
-};
-
-const INHERITANCE_LABELS: Record<string, string> = {
+const ENUM_LABELS: Record<string, string> = {
   autosomal_recessive: 'Autosomal recessive',
   autosomal_dominant: 'Autosomal dominant',
   x_linked_recessive: 'X-linked recessive',
   x_linked_dominant: 'X-linked dominant',
   mitochondrial: 'Mitochondrial',
+  shared_variant: 'Shared parental variant',
+  parent_only: 'Variant in one parent only',
+  same_gene_different_variant: 'Compound heterozygous pair',
+  uncertain_variant: 'Uncertain variant',
+  unassigned_variant: 'Unassigned variant',
+  pathogenic: 'Pathogenic',
+  likely_pathogenic: 'Likely pathogenic',
+  vus: 'Variant of uncertain significance',
+  likely_benign: 'Likely benign',
+  benign: 'Benign',
+  unknown: 'Unknown',
+  homozygous: 'Homozygous',
+  heterozygous: 'Heterozygous',
+  hemizygous: 'Hemizygous',
+  eligible: 'Eligible',
+  not_calculable: 'Not calculable',
+  excluded: 'Excluded',
+  pending_evaluation: 'Pending evaluation',
+  calculated: 'Calculated',
+  calculated_transmission_only: 'Calculated (transmission only)',
+  uncertain_classification: 'Uncertain classification',
+  no_gene_assigned: 'No gene assigned',
+  inheritance_unknown: 'Inheritance unknown',
+  parent_genotype_unknown: 'Parent genotype unknown',
+  other_parent_status_unknown: 'Other parent status unknown',
+  other_parent_uncertain_variant: "Other parent's variant uncertain",
+  pending_compound_het_evaluation: 'Pending compound-heterozygous evaluation',
+  engine_not_calculable: 'Not calculable',
+  compound_het_condition_mismatch: 'Compound heterozygous condition mismatch',
+  compound_het_evidence_missing: 'Compound heterozygous evidence missing',
+  phase_unresolved: 'Phase unresolved',
+  unrelated: 'Unrelated',
+  first_cousin: 'First cousins',
+  second_cousin: 'Second cousins',
+  third_cousin: 'Third cousins',
+  first_cousin_once_removed: 'First cousins once removed',
+  second_cousin_once_removed: 'Second cousins once removed',
+  double_first_cousin: 'Double first cousins',
+  half_sibling: 'Half-siblings',
+  uncle_niece: 'Uncle/niece or aunt/nephew',
+  other: 'Other',
+  tested_negative: 'Tested negative (reference)',
+  not_detected: 'Not detected (not established)',
+  unaffected: 'Unaffected (reference)',
+  carrier: 'Carrier',
+  affected: 'Affected',
+  variant_present: 'Variant present',
+  none: 'None',
+  offline_index: 'Offline index',
+  live_clinvar: 'Live ClinVar',
+  relationship_expectation: 'Relationship expectation',
+  user_supplied: 'User supplied',
 };
 
+function hasEnumLabel(value: string): boolean {
+  return (
+    Object.prototype.hasOwnProperty.call(ENUM_LABELS, value) ||
+    Object.prototype.hasOwnProperty.call(ENUM_LABELS, value.toLowerCase())
+  );
+}
+
+function inlineCase(label: string): string {
+  if (/^X-linked\b/.test(label)) return label;
+  return label.charAt(0).toLowerCase() + label.slice(1);
+}
+
+/** One shared formatter for raw backend enum values and tokens. */
+export function formatEnumLabel(
+  value: string | null | undefined,
+  options: { inline?: boolean } = {},
+): string {
+  const raw = value?.trim() ?? '';
+  if (!raw) return '';
+  const mapped = hasEnumLabel(raw)
+    ? ENUM_LABELS[raw] ?? ENUM_LABELS[raw.toLowerCase()]
+    : raw.replaceAll('_', ' ');
+  return options.inline ? inlineCase(mapped) : mapped;
+}
+
+/** Replace known raw enum tokens inside backend sentences with readable labels. */
+export function formatBackendText(text: string | null | undefined): string {
+  if (!text) return '';
+  return text.replace(/\b(?:[a-z][a-z0-9]*(?:_[a-z0-9]+)+|vus)\b/g, (token) =>
+    hasEnumLabel(token) ? formatEnumLabel(token, { inline: true }) : token,
+  );
+}
+
+export function findingTypeLabel(type: FindingType): string {
+  return hasEnumLabel(type) ? formatEnumLabel(type) : 'Finding';
+}
+
 export function formatClassification(value: VariantClassification | null | undefined): string {
-  return value ? CLASSIFICATION_LABELS[value] ?? 'Unclassified' : 'Unclassified';
+  if (!value || value === 'unknown') return 'Unclassified';
+  return formatEnumLabel(value);
 }
 
 export function formatZygosity(value: Zygosity | null | undefined): string {
-  return value ? ZYGOSITY_LABELS[value] ?? 'Unknown' : 'Unknown';
+  if (!value || value === 'unknown') return 'Unknown';
+  return formatEnumLabel(value);
 }
 
 export function formatInheritance(value: string | null | undefined): string {
   if (!value) return 'Not reported';
   const normalized = value.trim();
   if (!normalized) return 'Not reported';
-  return (
-    INHERITANCE_LABELS[normalized] ??
-    INHERITANCE_LABELS[normalized.toLowerCase()] ??
-    normalized.replaceAll('_', ' ')
-  );
+  return formatEnumLabel(normalized);
 }
 
 export function formatInheritanceSource(value: string | null | undefined): string {
@@ -196,11 +255,8 @@ export function isCarrierStatus(status: string | null | undefined): boolean {
 export function parentGenotypeWords(status: string | null | undefined): string {
   const normalized = (status ?? '').trim().toLowerCase();
   if (!normalized || normalized === 'unknown') return 'unknown';
-  if (normalized === 'tested_negative') return 'tested negative (reference)';
-  if (normalized === 'not_detected') return 'not detected (not established)';
-  if (normalized === 'unaffected') return 'unaffected (reference)';
   if (normalized.startsWith('carrier of ')) return normalized;
-  return normalized.replaceAll('_', ' ');
+  return formatEnumLabel(normalized, { inline: true });
 }
 
 export const PARENT_LABELS: Record<ParentId, string> = {
@@ -315,6 +371,104 @@ export function parseEvidenceOneLine(sources: string[] | null | undefined): stri
   return parts.join('; ');
 }
 
-export function variantDisplayName(variant: FindingVariant): string {
-  return variant.variant_name || variant.variant_id || 'Variant not reported';
+function parseVariantCoordinate(value: string): string | null {
+  const match = value
+    .trim()
+    .match(/^((?:chr)?[0-9A-Za-z]+)[:\s-](\d+)[:\s-]([ACGTN]+)[>:\s/-]([ACGTN]+)$/i);
+  if (!match) return null;
+  return `${match[1]}:${match[2]} ${match[3].toUpperCase()}>${match[4].toUpperCase()}`;
+}
+
+function isCoordinateLikeName(value: string): boolean {
+  if (parseVariantCoordinate(value)) return true;
+  return /^(?:chr)?[0-9A-Za-z_]+[:-]\d+/.test(value.trim());
+}
+
+function isHumanReadableVariantName(name: string, gene?: string | null): boolean {
+  const trimmed = name.trim();
+  if (!trimmed) return false;
+  const normalizedGene = gene?.trim().toUpperCase();
+  if (normalizedGene && trimmed.toUpperCase() === normalizedGene) return false;
+  return !isCoordinateLikeName(trimmed);
+}
+
+export interface VariantDisplayInfo {
+  primary: string;
+  build: string | null;
+}
+
+export function variantDisplay(
+  variant: FindingVariant,
+  genomeBuild?: string | null,
+): VariantDisplayInfo {
+  const rawName = variant.variant_name?.trim() ?? '';
+  if (rawName && isHumanReadableVariantName(rawName, variant.gene)) {
+    return { primary: rawName, build: null };
+  }
+  const rawId = variant.variant_id?.trim() ?? '';
+  const candidate = rawId || (isCoordinateLikeName(rawName) ? rawName : '');
+  if (!candidate) {
+    return { primary: rawName || 'Variant not reported', build: null };
+  }
+  const parsed = parseVariantCoordinate(candidate);
+  if (parsed) {
+    return { primary: parsed, build: genomeBuild?.trim() || null };
+  }
+  return { primary: candidate, build: null };
+}
+
+export function variantDisplayName(
+  variant: FindingVariant,
+  genomeBuild?: string | null,
+): string {
+  const display = variantDisplay(variant, genomeBuild);
+  return display.build ? `${display.primary} (${display.build})` : display.primary;
+}
+
+export interface UniqueUncertainVariant {
+  key: string;
+  gene: string;
+  variant: FindingVariant;
+  parents: ParentId[];
+}
+
+export function getUniqueUncertainVariants(
+  result: OffspringRiskAssessmentResponse,
+): UniqueUncertainVariant[] {
+  const byKey = new Map<string, UniqueUncertainVariant>();
+  for (const finding of getUncertainFindings(result)) {
+    const sources: Array<[ParentId, FindingVariant[] | undefined]> = [
+      ['parent1', finding.parent1_variants],
+      ['parent2', finding.parent2_variants],
+    ];
+    for (const [parent, variants] of sources) {
+      for (const [variantIndex, variant] of (variants ?? []).entries()) {
+        const gene = (variant.gene || finding.gene || '').trim() || 'Gene not reported';
+        const idPart = (variant.variant_id || variant.variant_name || '').trim().toLowerCase();
+        const key = `${gene.toLowerCase()}\u0000${
+          idPart || `missing-${finding.finding_id}-${parent}-${variantIndex}`
+        }`;
+        let row = byKey.get(key);
+        if (!row) {
+          row = { key, gene, variant, parents: [] };
+          byKey.set(key, row);
+        }
+        if (!row.parents.includes(parent)) row.parents.push(parent);
+      }
+    }
+  }
+  return Array.from(byKey.values());
+}
+
+export function getGenomeBuild(
+  result: OffspringRiskAssessmentResponse,
+  parents?: ParentId[],
+): string | null {
+  const summaries = result.parsing_summaries ?? [];
+  const filtered =
+    parents && parents.length > 0
+      ? summaries.filter((summary) => parents.includes(summary.parent))
+      : summaries;
+  const builds = dedupeStrings(filtered.map((summary) => summary.genome_build));
+  return builds.length === 1 ? builds[0] : null;
 }

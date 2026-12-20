@@ -6,22 +6,106 @@ import type {
 } from '../../types/consanguinity';
 import {
   PARENT_LABELS,
-  SCENARIO_LABELS,
   dedupeStrings,
+  formatBackendText,
   formatBp,
   formatCount,
+  formatEnumLabel,
   getDiscussionPoints,
-  getUncertainFindings,
-  variantDisplayName,
+  getGenomeBuild,
+  getUniqueUncertainVariants,
+  variantDisplay,
 } from './format';
 import { AffectedEstimateBar } from './OutcomeViz';
 import { BulletList, Collapsible } from './ui';
 
 function humanizeSource(source: string | null | undefined): string {
   if (!source) return 'not reported';
-  if (source === 'offline_index') return 'offline index';
-  if (source === 'live_clinvar') return 'live ClinVar';
-  return source.replaceAll('_', ' ');
+  return formatEnumLabel(source, { inline: true });
+}
+
+const SKIP_REASON_ORDER: string[] = [
+  'population not specified',
+  'population not in the frequency table',
+  'gene not in the frequency table',
+  'detection rate missing from the carrier-frequency row',
+];
+
+function describeSkippedReason(reason: string): string {
+  const lower = reason.toLowerCase();
+  if (lower.includes('population not specified')) return 'population not specified';
+  if (lower.includes('is not present in the carrier-frequency table')) {
+    return 'population not in the frequency table';
+  }
+  if (lower.includes('gene is missing from the carrier-frequency table')) {
+    return 'gene not in the frequency table';
+  }
+  if (lower.includes('detection_rate is missing')) {
+    return 'detection rate missing from the carrier-frequency row';
+  }
+  return reason.replace(/[.;\s]+$/, '').trim();
+}
+
+function groupWarnings(rawWarnings: string[]): string[] {
+  const warnings = dedupeStrings(rawWarnings);
+  interface SkipGroup {
+    residual: boolean;
+    genes: Set<string>;
+    phrases: Set<string>;
+  }
+  type ParsedWarning =
+    | { kind: 'skip'; key: 'estimate' | 'residual' }
+    | { kind: 'text'; text: string };
+  const groups = new Map<string, SkipGroup>();
+  const parsed: ParsedWarning[] = [];
+  for (const warning of warnings) {
+    const match = warning.match(
+      /^Bayesian (residual-risk )?estimate for (.+?) skipped:\s*(.+)$/i,
+    );
+    if (!match) {
+      parsed.push({ kind: 'text', text: warning });
+      continue;
+    }
+    const key = match[1] ? 'residual' : 'estimate';
+    const gene = match[2].trim();
+    const phrase = describeSkippedReason(match[3]);
+    let group = groups.get(key);
+    if (!group) {
+      group = { residual: key === 'residual', genes: new Set(), phrases: new Set() };
+      groups.set(key, group);
+    }
+    group.genes.add(gene);
+    group.phrases.add(phrase);
+    parsed.push({ kind: 'skip', key });
+  }
+  const emitted = new Set<string>();
+  const output: string[] = [];
+  for (const item of parsed) {
+    if (item.kind === 'text') {
+      output.push(formatBackendText(item.text));
+      continue;
+    }
+    if (emitted.has(item.key)) continue;
+    emitted.add(item.key);
+    const group = groups.get(item.key);
+    if (!group) continue;
+    const genes = Array.from(group.genes)
+      .sort((a, b) => a.localeCompare(b))
+      .join(', ');
+    const phrases = Array.from(group.phrases).sort((a, b) => {
+      const aIndex = SKIP_REASON_ORDER.indexOf(a);
+      const bIndex = SKIP_REASON_ORDER.indexOf(b);
+      if (aIndex !== -1 && bIndex !== -1) return aIndex - bIndex;
+      if (aIndex !== -1) return -1;
+      if (bIndex !== -1) return 1;
+      return a.localeCompare(b);
+    });
+    const label = group.residual
+      ? 'Model-based residual-risk estimates'
+      : 'Model-based estimates';
+    output.push(formatBackendText(`${label} were skipped for ${genes} (${phrases.join(' or ')}).`));
+  }
+  return output;
 }
 
 export function ContextNotices({
@@ -30,7 +114,7 @@ export function ContextNotices({
   result: OffspringRiskAssessmentResponse;
 }) {
   const summary = result.consanguinity_summary;
-  const contextText = result.consanguinity_context?.trim() ?? '';
+  const contextText = formatBackendText(result.consanguinity_context?.trim() ?? '');
   const isRelated =
     summary != null &&
     summary.basis !== 'none' &&
@@ -52,7 +136,7 @@ export function ContextNotices({
     }
   }
   const unmatched = (result.unmatched_family_history ?? [])
-    .map((item) => item.description?.trim())
+    .map((item) => formatBackendText(item.description?.trim()))
     .filter((item): item is string => Boolean(item));
   if (parts.length === 0 && unmatched.length === 0) return null;
   return (
@@ -85,29 +169,9 @@ function UncertainVariantsPanel({
 }: {
   result: OffspringRiskAssessmentResponse;
 }) {
-  const findings = getUncertainFindings(result);
-  const count = result.uncertain_variant_count ?? 0;
-  if (findings.length === 0 && count === 0) return null;
-  const seenRows = new Set<string>();
-  const rows = findings.flatMap((finding, findingIndex) =>
-    [...(finding.parent1_variants ?? []), ...(finding.parent2_variants ?? [])]
-      .map((variant, variantIndex) => {
-        const gene = variant.gene || finding.gene || 'Gene not reported';
-        const variantName = variantDisplayName(variant);
-        const dedupeKey = `${gene.toLowerCase()}\u0000${variantName.toLowerCase()}`;
-        return {
-          key: `${finding.finding_id}-${findingIndex}-${variantIndex}`,
-          dedupeKey,
-          gene,
-          variant: variantName,
-        };
-      })
-      .filter((row) => {
-        if (seenRows.has(row.dedupeKey)) return false;
-        seenRows.add(row.dedupeKey);
-        return true;
-      }),
-  );
+  const rows = getUniqueUncertainVariants(result);
+  const count = rows.length;
+  if (rows.length === 0 && (result.uncertain_variant_count ?? 0) === 0) return null;
   return (
     <Collapsible
       title="Uncertain variants (excluded from calculation)"
@@ -115,17 +179,32 @@ function UncertainVariantsPanel({
     >
       {rows.length > 0 ? (
         <ul className="divide-y divide-gray-100 text-sm">
-          {rows.map((row) => (
-            <li
-              key={row.key}
-              className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 py-1.5"
-            >
-              <span className="font-semibold text-gray-900">{row.gene}</span>
-              <span className="break-all font-mono text-xs text-gray-700">
-                {row.variant}
-              </span>
-            </li>
-          ))}
+          {rows.map((row) => {
+            const genomeBuild = getGenomeBuild(
+              result,
+              row.parents.length > 0 ? row.parents : undefined,
+            );
+            const display = variantDisplay(row.variant, genomeBuild);
+            return (
+              <li
+                key={row.key}
+                className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 py-1.5"
+              >
+                <span className="font-semibold text-gray-900">{row.gene}</span>
+                <span className="break-all font-mono text-xs text-gray-700">
+                  {display.primary}
+                  {display.build && (
+                    <span className="ml-1 font-sans text-[11px] text-gray-500">
+                      ({display.build})
+                    </span>
+                  )}
+                </span>
+                {row.parents.length > 1 && (
+                  <span className="text-xs text-gray-600">(both parents)</span>
+                )}
+              </li>
+            );
+          })}
         </ul>
       ) : (
         <p className="text-sm text-gray-600">
@@ -171,7 +250,7 @@ function AdditionalEstimatesPanel({
                   {estimate.gene || 'Gene not reported'}
                 </th>
                 <td className="px-3 py-2 text-gray-800">
-                  {SCENARIO_LABELS[estimate.scenario] ?? 'Other scenario'}
+                  {formatEnumLabel(estimate.scenario) || 'Other scenario'}
                 </td>
                 <td className="min-w-[190px] px-3 py-2 text-gray-900">
                   <AffectedEstimateBar value={estimate.affected_probability} />
@@ -200,15 +279,19 @@ function ClinicalDiscussionPanel({
       <ul className="space-y-3">
         {points.map((point) => (
           <li key={point.key}>
-            <p className="text-sm font-semibold text-gray-900">{point.option}</p>
+            <p className="text-sm font-semibold text-gray-900">
+              {formatBackendText(point.option)}
+            </p>
             <p className="mt-0.5 break-words text-sm text-gray-700">
-              {point.reason}
+              {formatBackendText(point.reason)}
             </p>
           </li>
         ))}
       </ul>
       {disclaimers.length > 0 && (
-        <p className="mt-3 text-xs text-gray-600">{disclaimers.join(' ')}</p>
+        <p className="mt-3 text-xs text-gray-600">
+          {disclaimers.map(formatBackendText).join(' ')}
+        </p>
       )}
     </Collapsible>
   );
@@ -224,7 +307,7 @@ function rohSummaryLine(summary: RohSummaryModel): string {
     )}.`;
   }
   if (summary.f_roh_unavailable_reason) {
-    return `${parent}: ${summary.f_roh_unavailable_reason}`;
+    return `${parent}: ${formatBackendText(summary.f_roh_unavailable_reason)}`;
   }
   return `${parent}: ROH not available.`;
 }
@@ -269,13 +352,13 @@ function ParentFileSummary({
 }
 
 function MethodPanel({ result }: { result: OffspringRiskAssessmentResponse }) {
-  const limitations = dedupeStrings(result.limitations);
-  const warnings = dedupeStrings(result.warnings);
+  const limitations = dedupeStrings(result.limitations).map(formatBackendText);
+  const warnings = groupWarnings(result.warnings ?? []);
   const parseSummaries = result.parsing_summaries ?? [];
   const annotationSummaries = result.annotation_summaries ?? [];
   const rohSummaries = result.roh_summaries ?? [];
   const unclassified = result.unclassified_variant_count ?? 0;
-  const uncertain = result.uncertain_variant_count ?? 0;
+  const uncertain = getUniqueUncertainVariants(result).length;
   return (
     <Collapsible title="Method, data quality and limitations">
       <div className="space-y-4">

@@ -15,6 +15,7 @@ import {
   formatCount,
   getCalculatedFindings,
   getNeedsInfoFindings,
+  getUniqueUncertainVariants,
   isCarrierStatus,
 } from './format';
 import { OutcomeBar, OutcomeLegend, TransmissionBar } from './OutcomeViz';
@@ -213,8 +214,7 @@ export default function ResultsSummary({
     : sortedFindings.slice(0, 12);
   const calculatedCount = calculatedFindings.length;
   const needsInfoCount = getNeedsInfoFindings(result).length;
-  const uncertainCount =
-    result.uncertain_variant_count ?? 0;
+  const uncertainCount = getUniqueUncertainVariants(result).length;
   const buttonClass =
     'inline-flex items-center gap-1.5 rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-900 hover:bg-gray-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60';
   const primaryButtonClass =

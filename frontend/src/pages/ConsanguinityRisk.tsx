@@ -13,7 +13,11 @@ import OptionalInfo from '../components/consanguinity/OptionalInfo';
 import ResultsSummary from '../components/consanguinity/ResultsSummary';
 import SecondaryPanels from '../components/consanguinity/SecondaryPanels';
 import UploadForm from '../components/consanguinity/UploadForm';
-import { getCalculatedFindings, getNeedsInfoFindings } from '../components/consanguinity/format';
+import {
+  getCalculatedFindings,
+  getGenomeBuild,
+  getNeedsInfoFindings,
+} from '../components/consanguinity/format';
 import { Icon } from '../components/consanguinity/ui';
 import {
   DEFAULT_MAX_VCF_MB,
@@ -325,6 +329,8 @@ export default function ConsanguinityRisk() {
   const populationEnabled = Boolean(annotationStatus?.carrier_frequencies?.configured);
   const calculatedFindings = result ? getCalculatedFindings(result) : [];
   const needsInfoFindings = result ? getNeedsInfoFindings(result) : [];
+  const parent1GenomeBuild = result ? getGenomeBuild(result, ['parent1']) : null;
+  const parent2GenomeBuild = result ? getGenomeBuild(result, ['parent2']) : null;
   const testedNegativeGenes: Array<{ parent: ParentId; gene: string }> = [];
   for (const parent of ['parent1', 'parent2'] as const) {
     const raw =
@@ -410,6 +416,8 @@ export default function ConsanguinityRisk() {
                 findings={calculatedFindings}
                 parent1Sex={resultParentSexes.parent1}
                 parent2Sex={resultParentSexes.parent2}
+                parent1GenomeBuild={parent1GenomeBuild}
+                parent2GenomeBuild={parent2GenomeBuild}
               />
             ) : (
               <section

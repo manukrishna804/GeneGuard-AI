@@ -6,6 +6,7 @@ import type {
   RiskFinding,
 } from '../../types/consanguinity';
 import {
+  formatBackendText,
   formatClassification,
   formatInheritance,
   formatInheritanceSource,
@@ -14,7 +15,7 @@ import {
   findingTypeLabel,
   parentGenotypeWords,
   parseEvidenceOneLine,
-  variantDisplayName,
+  variantDisplay,
 } from './format';
 import OutcomeDiagram, {
   OutcomeBar,
@@ -26,9 +27,11 @@ import { BulletList, Icon } from './ui';
 function VariantList({
   label,
   variants,
+  genomeBuild,
 }: {
   label: string;
   variants: FindingVariant[];
+  genomeBuild?: string | null;
 }) {
   if (variants.length === 0) {
     return null;
@@ -39,13 +42,19 @@ function VariantList({
       <ul className="space-y-2">
         {variants.map((variant, index) => {
           const evidence = parseEvidenceOneLine(variant.evidence_sources);
+          const display = variantDisplay(variant, genomeBuild);
           return (
             <li
               key={`${variant.variant_id ?? variant.variant_name ?? 'variant'}-${index}`}
               className="rounded-md border border-gray-200 bg-white px-3 py-2"
             >
               <p className="break-words text-sm font-medium text-gray-900">
-                {variantDisplayName(variant)}
+                {display.primary}
+                {display.build && (
+                  <span className="ml-1 text-[11px] font-normal text-gray-600">
+                    ({display.build})
+                  </span>
+                )}
               </p>
               <p className="text-xs text-gray-600">
                 {variant.gene || 'Gene not reported'} ·{' '}
@@ -73,9 +82,9 @@ function DetailBlock({
   title: string;
   items: Array<string | null | undefined> | null | undefined;
 }) {
-  const visible = (items ?? []).filter(
-    (item): item is string => typeof item === 'string' && item.trim() !== '',
-  );
+  const visible = (items ?? [])
+    .filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+    .map((item) => formatBackendText(item));
   if (visible.length === 0) {
     return null;
   }
@@ -153,10 +162,14 @@ function FindingSteps({
   finding,
   parent1Sex,
   parent2Sex,
+  parent1GenomeBuild,
+  parent2GenomeBuild,
 }: {
   finding: RiskFinding;
   parent1Sex: ParentSex;
   parent2Sex: ParentSex;
+  parent1GenomeBuild?: string | null;
+  parent2GenomeBuild?: string | null;
 }) {
   const calc = finding.calculation;
   const note = negativeTestNote(finding);
@@ -190,7 +203,13 @@ function FindingSteps({
           <p>Parent 2: {parentGenotypeWords(finding.parent2_status)}</p>
         </Step>
         <Step number={4} title="Possible offspring outcomes" className="md:col-span-2">
-          <OutcomeDiagram finding={finding} parent1Sex={parent1Sex} parent2Sex={parent2Sex} />
+          <OutcomeDiagram
+            finding={finding}
+            parent1Sex={parent1Sex}
+            parent2Sex={parent2Sex}
+            parent1GenomeBuild={parent1GenomeBuild}
+            parent2GenomeBuild={parent2GenomeBuild}
+          />
           {hasOutcomeProbabilities && calc && (
             <OutcomeBar
               affected={calc.affected_probability}
@@ -201,7 +220,11 @@ function FindingSteps({
           {note && (
             <div className="mt-2 border-t border-gray-100 pt-2">
               <p className="font-medium text-gray-900">{note.note}</p>
-              {note.residual && <p className="mt-0.5 break-words text-gray-700">{note.residual}</p>}
+              {note.residual && (
+                <p className="mt-0.5 break-words text-gray-700">
+                  {formatBackendText(note.residual)}
+                </p>
+              )}
             </div>
           )}
         </Step>
@@ -214,10 +237,14 @@ function FindingDetails({
   finding,
   parent1Sex,
   parent2Sex,
+  parent1GenomeBuild,
+  parent2GenomeBuild,
 }: {
   finding: RiskFinding;
   parent1Sex: ParentSex;
   parent2Sex: ParentSex;
+  parent1GenomeBuild?: string | null;
+  parent2GenomeBuild?: string | null;
 }) {
   const calculation = finding.calculation;
   const parent1Variants = finding.parent1_variants ?? [];
@@ -228,7 +255,13 @@ function FindingDetails({
   );
   return (
     <div className="space-y-4">
-      <FindingSteps finding={finding} parent1Sex={parent1Sex} parent2Sex={parent2Sex} />
+      <FindingSteps
+        finding={finding}
+        parent1Sex={parent1Sex}
+        parent2Sex={parent2Sex}
+        parent1GenomeBuild={parent1GenomeBuild}
+        parent2GenomeBuild={parent2GenomeBuild}
+      />
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <div className="space-y-4">
           <div>
@@ -237,8 +270,16 @@ function FindingDetails({
             </h4>
             {hasVariants ? (
               <div className="space-y-3">
-                <VariantList label="Parent 1" variants={parent1Variants} />
-                <VariantList label="Parent 2" variants={parent2Variants} />
+                <VariantList
+                  label="Parent 1"
+                  variants={parent1Variants}
+                  genomeBuild={parent1GenomeBuild}
+                />
+                <VariantList
+                  label="Parent 2"
+                  variants={parent2Variants}
+                  genomeBuild={parent2GenomeBuild}
+                />
               </div>
             ) : (
               <p className="text-xs text-gray-600">
@@ -251,7 +292,9 @@ function FindingDetails({
               Why calculated
             </h4>
             <p className="break-words text-xs text-gray-800">
-              {finding.reason || 'No calculation explanation was reported.'}
+              {finding.reason
+                ? formatBackendText(finding.reason)
+                : 'No calculation explanation was reported.'}
             </p>
             {calculation?.clinical_affected_probability != null && (
               <p className="mt-1 text-xs text-gray-800">
@@ -288,10 +331,14 @@ export default function FindingsTable({
   findings,
   parent1Sex = 'unknown',
   parent2Sex = 'unknown',
+  parent1GenomeBuild = null,
+  parent2GenomeBuild = null,
 }: {
   findings: RiskFinding[];
   parent1Sex?: ParentSex;
   parent2Sex?: ParentSex;
+  parent1GenomeBuild?: string | null;
+  parent2GenomeBuild?: string | null;
 }) {
   const baseId = useId();
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -398,6 +445,8 @@ export default function FindingsTable({
                           finding={finding}
                           parent1Sex={parent1Sex}
                           parent2Sex={parent2Sex}
+                          parent1GenomeBuild={parent1GenomeBuild}
+                          parent2GenomeBuild={parent2GenomeBuild}
                         />
                       </td>
                     </tr>

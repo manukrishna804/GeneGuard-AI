@@ -202,15 +202,25 @@ export default function OutcomeDiagram({
   finding,
   parent1Sex = 'unknown',
   parent2Sex = 'unknown',
+  parent1GenomeBuild = null,
+  parent2GenomeBuild = null,
 }: {
   finding: RiskFinding;
   parent1Sex?: ParentSex;
   parent2Sex?: ParentSex;
+  parent1GenomeBuild?: string | null;
+  parent2GenomeBuild?: string | null;
 }) {
   if (!finding.calculation) return null;
   let diagram = null;
   if (finding.finding_type === 'same_gene_different_variant') {
-    diagram = <CompoundHetDiagram finding={finding} />;
+    diagram = (
+      <CompoundHetDiagram
+        finding={finding}
+        parent1GenomeBuild={parent1GenomeBuild}
+        parent2GenomeBuild={parent2GenomeBuild}
+      />
+    );
   } else if (
     finding.inheritance === 'autosomal_recessive' ||
     finding.inheritance === 'autosomal_dominant'

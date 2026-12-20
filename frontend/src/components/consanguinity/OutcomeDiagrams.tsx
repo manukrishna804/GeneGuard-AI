@@ -1,5 +1,5 @@
 import type { ParentSex, RiskFinding } from '../../types/consanguinity';
-import { formatProbability } from './format';
+import { formatProbability, variantDisplay } from './format';
 import {
   buildCompoundHet,
   buildPunnett,
@@ -12,6 +12,8 @@ export interface DiagramProps {
   finding: RiskFinding;
   parent1Sex?: ParentSex;
   parent2Sex?: ParentSex;
+  parent1GenomeBuild?: string | null;
+  parent2GenomeBuild?: string | null;
 }
 
 const OUTCOME_FILL: Record<OutcomeKey, string> = {
@@ -93,7 +95,7 @@ function SvgCell({
           x={cx}
           y={startY + index * lineGap}
           textAnchor="middle"
-          fontSize={index === 0 ? (compact ? 12 : 13) : compact ? 10 : 10.5}
+          fontSize={index === 0 ? (compact ? 12 : 13) : compact ? 10 : 11}
           fontWeight={index === 0 ? 700 : 500}
           fill={OUTCOME_TEXT[cell.outcome]}
         >
@@ -228,7 +230,11 @@ export function XLinkedDiagrams({ finding, parent1Sex, parent2Sex }: DiagramProp
   );
 }
 
-export function CompoundHetDiagram({ finding }: { finding: RiskFinding }) {
+export function CompoundHetDiagram({
+  finding,
+  parent1GenomeBuild,
+  parent2GenomeBuild,
+}: DiagramProps) {
   const calc = finding.calculation;
   const result = buildCompoundHet({
     findingType: finding.finding_type,
@@ -242,6 +248,20 @@ export function CompoundHetDiagram({ finding }: { finding: RiskFinding }) {
     unaffectedProbability: calc?.unaffected_probability,
   });
   if (!calc || !result) return null;
+  const variantA = finding.parent1_variants?.[0];
+  const variantB = finding.parent2_variants?.[0];
+  const displayA = variantA
+    ? variantDisplay(variantA, parent1GenomeBuild)
+    : { primary: result.variantA, build: null };
+  const displayB = variantB
+    ? variantDisplay(variantB, parent2GenomeBuild)
+    : { primary: result.variantB, build: null };
+  const shortLabel = (label: string, fallback: string) => {
+    const text = label.trim() || fallback;
+    return text.length > 24 ? `${text.slice(0, 23)}…` : text;
+  };
+  const labelA = shortLabel(displayA.primary, result.variantA);
+  const labelB = shortLabel(displayB.primary, result.variantB);
   const splitLabel = (cell: DiagramCell) => {
     const separator = cell.label.indexOf(':');
     if (separator < 0) return [cell.label];
@@ -249,41 +269,53 @@ export function CompoundHetDiagram({ finding }: { finding: RiskFinding }) {
   };
   const aria =
     `Compound heterozygous diagram for ${finding.gene || 'this finding'}: ` +
-    `variant A ${result.variantA} in Parent 1 and variant B ${result.variantB} in Parent 2. ` +
+    `variant A ${displayA.primary}${displayA.build ? ` (${displayA.build})` : ''} in Parent 1 and ` +
+    `variant B ${displayB.primary}${displayB.build ? ` (${displayB.build})` : ''} in Parent 2. ` +
     `1 affected, 2 carrier, 1 unaffected of 4 combinations. ` +
     `Affected ${formatProbability(calc.affected_probability)}, ` +
     `carrier ${formatProbability(calc.carrier_probability)}, unaffected ${formatProbability(
       calc.unaffected_probability,
     )}.`;
   return (
-    <figure className="space-y-1">
+    <figure className="max-w-[520px] space-y-1">
       <p className="break-words text-xs text-gray-700">
-        Variant A = <span className="font-mono">{result.variantA}</span> · Variant B ={' '}
-        <span className="font-mono">{result.variantB}</span>
+        Variant A = <span className="font-mono">{displayA.primary}</span>
+        {displayA.build && (
+          <span className="ml-1 text-[11px] text-gray-500">({displayA.build})</span>
+        )}{' '}
+        · Variant B = <span className="font-mono">{displayB.primary}</span>
+        {displayB.build && (
+          <span className="ml-1 text-[11px] text-gray-500">({displayB.build})</span>
+        )}
       </p>
-      <svg viewBox="0 0 436 194" role="img" aria-label={aria} className="block h-auto w-full">
-        <text x={264} y={11} textAnchor="middle" fontSize={9.5} fontWeight={600} fill="#374151">
+      <svg
+        viewBox="0 0 436 194"
+        role="img"
+        aria-label={aria}
+        className="block h-auto w-full max-w-[520px]"
+      >
+        <text x={264} y={11} textAnchor="middle" fontSize={11.5} fontWeight={600} fill="#374151">
           Parent 1 passes
         </text>
-        <text x={186} y={26} textAnchor="middle" fontSize={10.5} fontWeight={700} fill="#111827">
+        <text x={186} y={26} textAnchor="middle" fontSize={12} fontWeight={700} fill="#111827">
           Variant A
         </text>
-        <text x={186} y={39} textAnchor="middle" fontSize={8.5} fontFamily="monospace" fill="#374151">
-          {result.variantA}
+        <text x={186} y={40} textAnchor="middle" fontSize={11} fontFamily="monospace" fill="#374151">
+          {labelA}
         </text>
-        <text x={350} y={26} textAnchor="middle" fontSize={10.5} fontWeight={700} fill="#111827">
+        <text x={350} y={26} textAnchor="middle" fontSize={12} fontWeight={700} fill="#111827">
           Normal
         </text>
-        <text x={52} y={42} textAnchor="middle" fontSize={9.5} fontWeight={600} fill="#374151">
+        <text x={52} y={42} textAnchor="middle" fontSize={11.5} fontWeight={600} fill="#374151">
           Parent 2 passes
         </text>
-        <text x={52} y={76} textAnchor="middle" fontSize={10.5} fontWeight={700} fill="#111827">
+        <text x={52} y={76} textAnchor="middle" fontSize={12} fontWeight={700} fill="#111827">
           Variant B
         </text>
-        <text x={52} y={89} textAnchor="middle" fontSize={8.5} fontFamily="monospace" fill="#374151">
-          {result.variantB}
+        <text x={52} y={90} textAnchor="middle" fontSize={11} fontFamily="monospace" fill="#374151">
+          {labelB}
         </text>
-        <text x={52} y={148} textAnchor="middle" fontSize={10.5} fontWeight={700} fill="#111827">
+        <text x={52} y={148} textAnchor="middle" fontSize={12} fontWeight={700} fill="#111827">
           Normal
         </text>
         {result.cells.map((cell, index) => (
