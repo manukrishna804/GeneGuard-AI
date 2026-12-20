@@ -1,18 +1,28 @@
 import { Fragment, useId, useState } from 'react';
+import type { ReactNode } from 'react';
 import type {
   FindingVariant,
+  ParentSex,
   RiskFinding,
 } from '../../types/consanguinity';
 import {
   formatClassification,
   formatInheritance,
+  formatInheritanceSource,
   formatProbability,
   formatZygosity,
   findingTypeLabel,
+  parentGenotypeWords,
   parseEvidenceOneLine,
   variantDisplayName,
 } from './format';
+import OutcomeDiagram, {
+  OutcomeBar,
+  OutcomeLegend,
+  TransmissionBar,
+} from './OutcomeViz';
 import { BulletList, Icon } from './ui';
+
 function VariantList({
   label,
   variants,
@@ -55,6 +65,7 @@ function VariantList({
     </div>
   );
 }
+
 function DetailBlock({
   title,
   items,
@@ -75,7 +86,139 @@ function DetailBlock({
     </div>
   );
 }
-function FindingDetails({ finding }: { finding: RiskFinding }) {
+
+function Step({
+  number,
+  title,
+  className = '',
+  children,
+}: {
+  number: number;
+  title: string;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <li className={`rounded-md border border-gray-200 bg-white p-3 ${className}`}>
+      <p className="flex items-center gap-2 text-xs font-semibold text-gray-900">
+        <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-primary text-[11px] font-bold text-white">
+          {number}
+        </span>
+        {title}
+      </p>
+      <div className="mt-1.5 space-y-1 text-xs text-gray-800">{children}</div>
+    </li>
+  );
+}
+
+function variantStepLines(finding: RiskFinding): string[] {
+  const gene = finding.gene || 'Gene not assigned';
+  const groups: Array<[string, FindingVariant[]]> = [
+    ['Parent 1', finding.parent1_variants ?? []],
+    ['Parent 2', finding.parent2_variants ?? []],
+  ];
+  return groups.map(([label, variants]) => {
+    if (variants.length === 0) {
+      return `${label}: no qualifying variant listed`;
+    }
+    const classifications = variants
+      .map((variant) => `${variant.gene || gene} · ${formatClassification(variant.classification)}`)
+      .join('; ');
+    return `${label}: ${classifications}`;
+  });
+}
+
+function negativeTestNote(finding: RiskFinding): {
+  note: string;
+  residual: string | null;
+} | null {
+  const parent1 = (finding.parent1_status ?? '').trim().toLowerCase() === 'tested_negative';
+  const parent2 = (finding.parent2_status ?? '').trim().toLowerCase() === 'tested_negative';
+  if (!parent1 && !parent2) return null;
+  const parent =
+    parent1 && parent2 ? 'Parent 1 and Parent 2' : parent1 ? 'Parent 1' : 'Parent 2';
+  const residual =
+    (finding.caveats ?? []).find((caveat) =>
+      /residual|negative[\s-]?test/i.test(caveat),
+    ) ?? null;
+  return {
+    note: `Calculation is based on a reported negative test for ${
+      finding.gene || 'this gene'
+    } (${parent}).`,
+    residual,
+  };
+}
+
+function FindingSteps({
+  finding,
+  parent1Sex,
+  parent2Sex,
+}: {
+  finding: RiskFinding;
+  parent1Sex: ParentSex;
+  parent2Sex: ParentSex;
+}) {
+  const calc = finding.calculation;
+  const note = negativeTestNote(finding);
+  const hasOutcomeProbabilities =
+    calc != null &&
+    (typeof calc.affected_probability === 'number' ||
+      typeof calc.carrier_probability === 'number' ||
+      typeof calc.unaffected_probability === 'number');
+  return (
+    <section aria-label="How this result was determined">
+      <h4 className="mb-2 text-sm font-semibold text-gray-900">
+        How this result was determined
+      </h4>
+      <ol className="grid gap-3 md:grid-cols-2">
+        <Step number={1} title="Variant found">
+          {variantStepLines(finding).map((line) => (
+            <p key={line} className="break-words">
+              {line}
+            </p>
+          ))}
+        </Step>
+        <Step number={2} title="Condition and inheritance model">
+          <p className="break-words">
+            {finding.condition || 'Condition not reported'} ·{' '}
+            {formatInheritance(finding.inheritance)} (
+            {formatInheritanceSource(finding.inheritance_source)})
+          </p>
+        </Step>
+        <Step number={3} title="Parent genotypes">
+          <p>Parent 1: {parentGenotypeWords(finding.parent1_status)}</p>
+          <p>Parent 2: {parentGenotypeWords(finding.parent2_status)}</p>
+        </Step>
+        <Step number={4} title="Possible offspring outcomes" className="md:col-span-2">
+          <OutcomeDiagram finding={finding} parent1Sex={parent1Sex} parent2Sex={parent2Sex} />
+          {hasOutcomeProbabilities && calc && (
+            <OutcomeBar
+              affected={calc.affected_probability}
+              carrier={calc.carrier_probability}
+              unaffected={calc.unaffected_probability}
+            />
+          )}
+          {note && (
+            <div className="mt-2 border-t border-gray-100 pt-2">
+              <p className="font-medium text-gray-900">{note.note}</p>
+              {note.residual && <p className="mt-0.5 break-words text-gray-700">{note.residual}</p>}
+            </div>
+          )}
+        </Step>
+      </ol>
+    </section>
+  );
+}
+
+function FindingDetails({
+  finding,
+  parent1Sex,
+  parent2Sex,
+}: {
+  finding: RiskFinding;
+  parent1Sex: ParentSex;
+  parent2Sex: ParentSex;
+}) {
   const calculation = finding.calculation;
   const parent1Variants = finding.parent1_variants ?? [];
   const parent2Variants = finding.parent2_variants ?? [];
@@ -84,63 +227,71 @@ function FindingDetails({ finding }: { finding: RiskFinding }) {
     (item) => item.description,
   );
   return (
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-      <div className="space-y-4">
-        <div>
-          <h4 className="mb-1 text-xs font-semibold text-gray-700">
-            Variants
-          </h4>
-          {hasVariants ? (
-            <div className="space-y-3">
-              <VariantList label="Parent 1" variants={parent1Variants} />
-              <VariantList label="Parent 2" variants={parent2Variants} />
-            </div>
-          ) : (
-            <p className="text-xs text-gray-600">
-              No variant detail was reported.
+    <div className="space-y-4">
+      <FindingSteps finding={finding} parent1Sex={parent1Sex} parent2Sex={parent2Sex} />
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <div className="space-y-4">
+          <div>
+            <h4 className="mb-1 text-xs font-semibold text-gray-700">
+              Variants
+            </h4>
+            {hasVariants ? (
+              <div className="space-y-3">
+                <VariantList label="Parent 1" variants={parent1Variants} />
+                <VariantList label="Parent 2" variants={parent2Variants} />
+              </div>
+            ) : (
+              <p className="text-xs text-gray-600">
+                No variant detail was reported.
+              </p>
+            )}
+          </div>
+          <div>
+            <h4 className="mb-1 text-xs font-semibold text-gray-700">
+              Why calculated
+            </h4>
+            <p className="break-words text-xs text-gray-800">
+              {finding.reason || 'No calculation explanation was reported.'}
             </p>
-          )}
+            {calculation?.clinical_affected_probability != null && (
+              <p className="mt-1 text-xs text-gray-800">
+                Clinical affected probability:{' '}
+                {formatProbability(
+                  calculation.clinical_affected_probability,
+                )}
+              </p>
+            )}
+          </div>
         </div>
-        <div>
-          <h4 className="mb-1 text-xs font-semibold text-gray-700">
-            Why calculated
-          </h4>
-          <p className="break-words text-xs text-gray-800">
-            {finding.reason || 'No calculation explanation was reported.'}
-          </p>
-          {calculation?.clinical_affected_probability != null && (
-            <p className="mt-1 text-xs text-gray-800">
-              Clinical affected probability:{' '}
-              {formatProbability(
-                calculation.clinical_affected_probability,
-              )}
-            </p>
-          )}
+        <div className="space-y-4">
+          <DetailBlock title="Caveats" items={finding.caveats} />
+          <DetailBlock
+            title="Missing evidence"
+            items={finding.missing_evidence}
+          />
+          <DetailBlock title="Family history" items={familyDescriptions} />
+          <DetailBlock
+            title="Consanguinity"
+            items={finding.consanguinity_context}
+          />
+          <DetailBlock
+            title="Runs of homozygosity"
+            items={finding.roh_context}
+          />
         </div>
-      </div>
-      <div className="space-y-4">
-        <DetailBlock title="Caveats" items={finding.caveats} />
-        <DetailBlock
-          title="Missing evidence"
-          items={finding.missing_evidence}
-        />
-        <DetailBlock title="Family history" items={familyDescriptions} />
-        <DetailBlock
-          title="Consanguinity"
-          items={finding.consanguinity_context}
-        />
-        <DetailBlock
-          title="Runs of homozygosity"
-          items={finding.roh_context}
-        />
       </div>
     </div>
   );
 }
+
 export default function FindingsTable({
   findings,
+  parent1Sex = 'unknown',
+  parent2Sex = 'unknown',
 }: {
   findings: RiskFinding[];
+  parent1Sex?: ParentSex;
+  parent2Sex?: ParentSex;
 }) {
   const baseId = useId();
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -153,11 +304,12 @@ export default function FindingsTable({
       <h3 id="findings-heading" className="mb-2 text-lg font-semibold text-gray-900">
         Findings
       </h3>
+      <OutcomeLegend className="mb-2" />
       <div className="overflow-x-auto rounded-lg border border-gray-200 bg-white">
         <table className="min-w-full divide-y divide-gray-200 text-left text-sm">
           <caption className="sr-only">
-            Calculated findings with affected, carrier, and unaffected
-            probabilities and expandable details
+            Calculated findings with offspring outcome probabilities and
+            expandable details
           </caption>
           <thead className="bg-gray-50 text-xs uppercase tracking-wide text-gray-600">
             <tr>
@@ -165,13 +317,7 @@ export default function FindingsTable({
                 Gene and condition
               </th>
               <th scope="col" className="px-4 py-3 font-semibold">
-                Affected
-              </th>
-              <th scope="col" className="px-4 py-3 font-semibold">
-                Carrier
-              </th>
-              <th scope="col" className="px-4 py-3 font-semibold">
-                Unaffected
+                Offspring outcomes
               </th>
               <th scope="col" className="px-4 py-3 font-semibold">
                 <span className="sr-only">Details</span>
@@ -184,6 +330,10 @@ export default function FindingsTable({
               const detailId = `${idBase}-finding-${index}`;
               const isOpen = Boolean(expanded[rowKey]);
               const calculation = finding.calculation;
+              const hasOutcomeProbabilities =
+                typeof calculation?.affected_probability === 'number' ||
+                typeof calculation?.carrier_probability === 'number' ||
+                typeof calculation?.unaffected_probability === 'number';
               return (
                 <Fragment key={rowKey}>
                   <tr>
@@ -201,14 +351,21 @@ export default function FindingsTable({
                           : ''}
                       </p>
                     </th>
-                    <td className="whitespace-nowrap px-4 py-3 font-semibold text-gray-900">
-                      {formatProbability(calculation?.affected_probability)}
-                    </td>
-                    <td className="whitespace-nowrap px-4 py-3 text-gray-900">
-                      {formatProbability(calculation?.carrier_probability)}
-                    </td>
-                    <td className="whitespace-nowrap px-4 py-3 text-gray-900">
-                      {formatProbability(calculation?.unaffected_probability)}
+                    <td className="px-4 py-3 align-middle">
+                      <div className="min-w-[210px] max-w-xs">
+                        {hasOutcomeProbabilities ? (
+                          <OutcomeBar
+                            affected={calculation?.affected_probability}
+                            carrier={calculation?.carrier_probability}
+                            unaffected={calculation?.unaffected_probability}
+                            compact
+                          />
+                        ) : calculation?.transmission_probability != null ? (
+                          <TransmissionBar value={calculation.transmission_probability} />
+                        ) : (
+                          <span className="text-xs text-gray-600">Not calculated</span>
+                        )}
+                      </div>
                     </td>
                     <td className="whitespace-nowrap px-4 py-3 text-right">
                       <button
@@ -236,8 +393,12 @@ export default function FindingsTable({
                   </tr>
                   {isOpen && (
                     <tr id={detailId} className="bg-gray-50">
-                      <td colSpan={5} className="px-4 py-4">
-                        <FindingDetails finding={finding} />
+                      <td colSpan={3} className="px-4 py-4">
+                        <FindingDetails
+                          finding={finding}
+                          parent1Sex={parent1Sex}
+                          parent2Sex={parent2Sex}
+                        />
                       </td>
                     </tr>
                   )}

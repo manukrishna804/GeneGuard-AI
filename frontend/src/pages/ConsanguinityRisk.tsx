@@ -8,6 +8,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import FindingsTable from '../components/consanguinity/FindingsTable';
 import NeedsInfoList from '../components/consanguinity/NeedsInfoList';
+import type { ConfirmedGeneTarget } from '../components/consanguinity/NeedsInfoList';
 import OptionalInfo from '../components/consanguinity/OptionalInfo';
 import ResultsSummary from '../components/consanguinity/ResultsSummary';
 import SecondaryPanels from '../components/consanguinity/SecondaryPanels';
@@ -16,8 +17,11 @@ import { getCalculatedFindings, getNeedsInfoFindings } from '../components/consa
 import { Icon } from '../components/consanguinity/ui';
 import {
   DEFAULT_MAX_VCF_MB,
+  addGeneToInput,
   buildAssessmentFormData,
   parentFromError,
+  previewGeneInput,
+  removeGeneFromInput,
   validateAssessmentInput,
 } from '../components/consanguinity/validation';
 import type { VcfFilePair } from '../components/consanguinity/validation';
@@ -27,7 +31,34 @@ import type {
   FieldErrors,
   OffspringRiskAssessmentResponse,
   ParentId,
+  ParentSex,
 } from '../types/consanguinity';
+
+type PendingAction =
+  | { kind: 'finding'; findingId: string }
+  | { kind: 'all' }
+  | { kind: 'chip'; key: string }
+  | null;
+
+function withTestedNegativeGene(
+  form: AssessmentFormValues,
+  parent: ParentId,
+  gene: string,
+  mode: 'add' | 'remove',
+): AssessmentFormValues {
+  const update = (raw: string) =>
+    mode === 'add' ? addGeneToInput(raw, gene) : removeGeneFromInput(raw, gene);
+  if (parent === 'parent1') {
+    return {
+      ...form,
+      parent1TestedNegativeGenes: update(form.parent1TestedNegativeGenes),
+    };
+  }
+  return {
+    ...form,
+    parent2TestedNegativeGenes: update(form.parent2TestedNegativeGenes),
+  };
+}
 
 function createInitialForm(): AssessmentFormValues {
   return {
@@ -112,6 +143,12 @@ export default function ConsanguinityRisk() {
   const [notice, setNotice] = useState('');
   const [result, setResult] = useState<OffspringRiskAssessmentResponse | null>(null);
   const [resultRun, setResultRun] = useState(0);
+  const [resultParentSexes, setResultParentSexes] = useState<{
+    parent1: ParentSex;
+    parent2: ParentSex;
+  }>({ parent1: 'unknown', parent2: 'unknown' });
+  const [pendingAction, setPendingAction] = useState<PendingAction>(null);
+  const [rerunError, setRerunError] = useState('');
   const submitController = useRef<AbortController | null>(null);
 
   const maxVcfMb =
@@ -168,15 +205,19 @@ export default function ConsanguinityRisk() {
 
   const handleCancel = () => submitController.current?.abort();
 
-  const handleSubmit = async () => {
+  const runAssessment = async (
+    formToUse: AssessmentFormValues,
+    options: { preserveResult: boolean; pending: PendingAction },
+  ) => {
     if (loading) return;
-    const errors = validateAssessmentInput(files, form, maxVcfMb);
+    const errors = validateAssessmentInput(files, formToUse, maxVcfMb);
     const errorCount = Object.keys(errors).length;
     if (errorCount > 0) {
       setFieldErrors(errors);
       setSubmitError(`Please correct the highlighted fields (${errorCount}) before submitting.`);
       setRetryable(false);
       setNotice('');
+      setPendingAction(null);
       return;
     }
     if (!files.parent1 || !files.parent2) return;
@@ -185,19 +226,25 @@ export default function ConsanguinityRisk() {
     const controller = new AbortController();
     submitController.current = controller;
     setLoading(true);
+    setPendingAction(options.pending);
     setFieldErrors({});
     setSubmitError('');
     setRetryable(false);
     setNotice('');
-    setResult(null);
+    setRerunError('');
+    if (!options.preserveResult) setResult(null);
     try {
       const formData = buildAssessmentFormData(
         { parent1: files.parent1, parent2: files.parent2 },
-        form,
+        formToUse,
       );
       const data = await assessVcf(formData, { token, signal: controller.signal });
       if (controller.signal.aborted) return;
       setResult(data);
+      setResultParentSexes({
+        parent1: formToUse.parent1Sex,
+        parent2: formToUse.parent2Sex,
+      });
       setResultRun((value) => value + 1);
     } catch (error) {
       if (
@@ -205,19 +252,68 @@ export default function ConsanguinityRisk() {
         isAbortError(error) ||
         (error instanceof ConsanguinityApiError && error.kind === 'aborted')
       ) {
-        setNotice('Assessment cancelled. No results were returned.');
+        if (options.preserveResult) {
+          setRerunError('Update cancelled. Showing the previous results.');
+        } else {
+          setNotice('Assessment cancelled. No results were returned.');
+        }
       } else {
         const mapped = mapSubmitError(error);
-        setFieldErrors(mapped.fieldErrors);
-        setSubmitError(mapped.message);
-        setRetryable(mapped.retryable);
+        if (options.preserveResult) {
+          setRerunError(mapped.message);
+        } else {
+          setFieldErrors(mapped.fieldErrors);
+          setSubmitError(mapped.message);
+          setRetryable(mapped.retryable);
+        }
       }
     } finally {
       if (submitController.current === controller) {
         submitController.current = null;
         setLoading(false);
+        setPendingAction(null);
       }
     }
+  };
+
+  const handleSubmit = () => {
+    void runAssessment(form, { preserveResult: false, pending: null });
+  };
+
+  const applyTestedNegativeChanges = (
+    changes: Array<{ parent: ParentId; gene: string; mode: 'add' | 'remove' }>,
+    pending: PendingAction,
+  ) => {
+    if (loading) return;
+    let nextForm = form;
+    for (const change of changes) {
+      nextForm = withTestedNegativeGene(nextForm, change.parent, change.gene, change.mode);
+    }
+    setForm(nextForm);
+    setFieldErrors({});
+    clearMessages();
+    void runAssessment(nextForm, { preserveResult: true, pending });
+  };
+
+  const handleConfirmNegative = (findingId: string, parent: ParentId, gene: string) => {
+    applyTestedNegativeChanges([{ parent, gene, mode: 'add' }], {
+      kind: 'finding',
+      findingId,
+    });
+  };
+
+  const handleConfirmAll = (targets: ConfirmedGeneTarget[]) => {
+    applyTestedNegativeChanges(
+      targets.map((target) => ({ ...target, mode: 'add' as const })),
+      { kind: 'all' },
+    );
+  };
+
+  const handleRemoveTestedNegative = (parent: ParentId, gene: string) => {
+    applyTestedNegativeChanges([{ parent, gene, mode: 'remove' }], {
+      kind: 'chip',
+      key: `${parent}:${gene.trim().toUpperCase()}`,
+    });
   };
 
   const annotationWarning =
@@ -229,6 +325,20 @@ export default function ConsanguinityRisk() {
   const populationEnabled = Boolean(annotationStatus?.carrier_frequencies?.configured);
   const calculatedFindings = result ? getCalculatedFindings(result) : [];
   const needsInfoFindings = result ? getNeedsInfoFindings(result) : [];
+  const testedNegativeGenes: Array<{ parent: ParentId; gene: string }> = [];
+  for (const parent of ['parent1', 'parent2'] as const) {
+    const raw =
+      parent === 'parent1'
+        ? form.parent1TestedNegativeGenes
+        : form.parent2TestedNegativeGenes;
+    for (const gene of previewGeneInput(raw)) {
+      testedNegativeGenes.push({ parent, gene });
+    }
+  }
+  const pendingFindingId =
+    pendingAction?.kind === 'finding' ? pendingAction.findingId : null;
+  const pendingAll = pendingAction?.kind === 'all';
+  const busyChipKey = pendingAction?.kind === 'chip' ? pendingAction.key : null;
 
   return (
     <div className="flex h-full flex-col gap-5 pb-10">
@@ -278,9 +388,29 @@ export default function ConsanguinityRisk() {
             <h2 id="results-heading" className="text-xl font-semibold text-gray-900">
               Results
             </h2>
-            <ResultsSummary result={result} token={token} />
+            <ResultsSummary
+              result={result}
+              token={token}
+              testedNegativeGenes={testedNegativeGenes}
+              busyChipKey={busyChipKey}
+              disabled={loading}
+              onRemoveTestedNegative={handleRemoveTestedNegative}
+            />
+            {rerunError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800"
+              >
+                <Icon name="error" className="text-base" />
+                <span>{rerunError}</span>
+              </div>
+            )}
             {calculatedFindings.length > 0 ? (
-              <FindingsTable findings={calculatedFindings} />
+              <FindingsTable
+                findings={calculatedFindings}
+                parent1Sex={resultParentSexes.parent1}
+                parent2Sex={resultParentSexes.parent2}
+              />
             ) : (
               <section
                 aria-labelledby="empty-results-heading"
@@ -300,7 +430,16 @@ export default function ConsanguinityRisk() {
                 )}
               </section>
             )}
-            {needsInfoFindings.length > 0 && <NeedsInfoList findings={needsInfoFindings} />}
+            {needsInfoFindings.length > 0 && (
+              <NeedsInfoList
+                findings={needsInfoFindings}
+                pendingFindingId={pendingFindingId}
+                pendingAll={pendingAll}
+                disabled={loading}
+                onConfirmNegative={handleConfirmNegative}
+                onConfirmAll={handleConfirmAll}
+              />
+            )}
             <SecondaryPanels result={result} />
           </section>
         )}

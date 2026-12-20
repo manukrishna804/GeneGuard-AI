@@ -37,6 +37,19 @@ export function previewGeneInput(raw: string): string[] {
   }
   return normalized;
 }
+export function addGeneToInput(raw: string, gene: string): string {
+  const symbol = gene.trim().toUpperCase();
+  if (!symbol) return raw;
+  const genes = previewGeneInput(raw);
+  if (!genes.includes(symbol)) genes.push(symbol);
+  return genes.join(', ');
+}
+export function removeGeneFromInput(raw: string, gene: string): string {
+  const symbol = gene.trim().toUpperCase();
+  return previewGeneInput(raw)
+    .filter((item) => item !== symbol)
+    .join(', ');
+}
 export function validateGeneInput(
   raw: string,
   fieldLabel: string,

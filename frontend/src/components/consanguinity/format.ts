@@ -150,6 +150,59 @@ export function formatInheritance(value: string | null | undefined): string {
   );
 }
 
+export function formatInheritanceSource(value: string | null | undefined): string {
+  const normalized = value?.trim().toLowerCase() ?? '';
+  if (!normalized) return 'source not reported';
+  if (normalized === 'variant annotation') return 'from variant annotation';
+  if (normalized.includes('condition mapping')) {
+    return 'development mapping, not authoritative';
+  }
+  return value?.trim() ?? 'source not reported';
+}
+
+export interface ConfirmableNegative {
+  findingId: string;
+  gene: string;
+  parent: ParentId;
+}
+
+export function getConfirmableNegative(
+  finding: RiskFinding,
+): ConfirmableNegative | null {
+  if (finding.reason_code !== 'other_parent_status_unknown') return null;
+  const gene = (finding.gene ?? '').trim();
+  if (!gene) return null;
+  const status1 = (finding.parent1_status ?? '').trim().toLowerCase();
+  const status2 = (finding.parent2_status ?? '').trim().toLowerCase();
+  const isVariantBearing = (status: string) =>
+    status === 'carrier' ||
+    status.startsWith('carrier of ') ||
+    status === 'affected' ||
+    status === 'variant present';
+  if (status2 === 'not_detected' && isVariantBearing(status1)) {
+    return { findingId: finding.finding_id, gene, parent: 'parent2' };
+  }
+  if (status1 === 'not_detected' && isVariantBearing(status2)) {
+    return { findingId: finding.finding_id, gene, parent: 'parent1' };
+  }
+  return null;
+}
+
+export function isCarrierStatus(status: string | null | undefined): boolean {
+  const normalized = (status ?? '').trim().toLowerCase();
+  return normalized === 'carrier' || normalized.startsWith('carrier of ');
+}
+
+export function parentGenotypeWords(status: string | null | undefined): string {
+  const normalized = (status ?? '').trim().toLowerCase();
+  if (!normalized || normalized === 'unknown') return 'unknown';
+  if (normalized === 'tested_negative') return 'tested negative (reference)';
+  if (normalized === 'not_detected') return 'not detected (not established)';
+  if (normalized === 'unaffected') return 'unaffected (reference)';
+  if (normalized.startsWith('carrier of ')) return normalized;
+  return normalized.replaceAll('_', ' ');
+}
+
 export const PARENT_LABELS: Record<ParentId, string> = {
   parent1: 'Parent 1',
   parent2: 'Parent 2',

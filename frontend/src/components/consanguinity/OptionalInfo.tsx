@@ -7,6 +7,7 @@ import type {
 } from '../../types/consanguinity';
 import { CONFIRMED_OPTIONS } from './format';
 import { Collapsible, FieldError, SelectInput, TextInput } from './ui';
+import { previewGeneInput, removeGeneFromInput } from './validation';
 const EMPTY_RELATIVE: FamilyHistoryFormEntry = {
   relationship: '',
   condition: '',
@@ -87,30 +88,60 @@ export default function OptionalInfo({
             Tested-negative genes
           </h4>
           <p className="mb-2 text-xs text-gray-600">
-            Enter genes with an explicit negative test result. Absence from a
-            VCF is not a negative test result.
+            Report genes with a negative test result supplied by the family.
+            Absence from a VCF is not a negative test result.
           </p>
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-            <TextInput
-              label="Parent 1 tested-negative genes"
-              value={form.parent1TestedNegativeGenes}
-              onChange={(value) =>
-                onFormChange({ parent1TestedNegativeGenes: value })
-              }
-              hint="Gene symbols separated by commas, spaces, or semicolons."
-              error={errors.parent1TestedNegativeGenes}
-              disabled={disabled}
-            />
-            <TextInput
-              label="Parent 2 tested-negative genes"
-              value={form.parent2TestedNegativeGenes}
-              onChange={(value) =>
-                onFormChange({ parent2TestedNegativeGenes: value })
-              }
-              hint="Gene symbols separated by commas, spaces, or semicolons."
-              error={errors.parent2TestedNegativeGenes}
-              disabled={disabled}
-            />
+            {(
+              [
+                ['Parent 1', 'parent1TestedNegativeGenes'],
+                ['Parent 2', 'parent2TestedNegativeGenes'],
+              ] as const
+            ).map(([label, key]) => {
+              const value = form[key];
+              const genes = previewGeneInput(value);
+              const patchFor = (next: string): Partial<AssessmentFormValues> =>
+                key === 'parent1TestedNegativeGenes'
+                  ? { parent1TestedNegativeGenes: next }
+                  : { parent2TestedNegativeGenes: next };
+              return (
+                <div key={key}>
+                  <TextInput
+                    label={`${label} tested-negative genes`}
+                    value={value}
+                    onChange={(next) => onFormChange(patchFor(next))}
+                    hint="Gene symbols separated by commas, spaces, or semicolons."
+                    error={errors[key]}
+                    disabled={disabled}
+                  />
+                  {genes.length > 0 && (
+                    <div className="mt-1.5 flex flex-wrap gap-1.5" aria-label={`${label} negative test gene chips`}>
+                      {genes.map((gene) => (
+                        <span
+                          key={gene}
+                          className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-xs text-amber-950"
+                        >
+                          {gene}
+                          <button
+                            type="button"
+                            disabled={disabled}
+                            onClick={() =>
+                              onFormChange(
+                                patchFor(removeGeneFromInput(value, gene)),
+                              )
+                            }
+                            aria-label={`Remove ${gene} from ${label} tested-negative genes`}
+                            className="rounded px-0.5 leading-none text-amber-800 hover:text-red-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-60"
+                          >
+                            ✕
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </section>
         <section aria-labelledby={`${fieldsetId}-child`}>

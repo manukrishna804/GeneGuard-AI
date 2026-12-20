@@ -7,12 +7,17 @@ import {
 import type {
   Explanation,
   OffspringRiskAssessmentResponse,
+  ParentId,
+  RiskFinding,
 } from '../../types/consanguinity';
 import {
+  PARENT_LABELS,
   formatCount,
   getCalculatedFindings,
   getNeedsInfoFindings,
+  isCarrierStatus,
 } from './format';
+import { OutcomeBar, OutcomeLegend, TransmissionBar } from './OutcomeViz';
 import { BulletList, Icon } from './ui';
 const REPORT_FILENAME = 'geneguard_module4_report.html';
 function apiErrorMessage(error: unknown, fallback: string): string {
@@ -37,13 +42,43 @@ function SummaryCount({ label, value }: { label: string; value: number }) {
     </div>
   );
 }
+function CarrierBadge({ finding }: { finding: RiskFinding }) {
+  const parent1 = isCarrierStatus(finding.parent1_status);
+  const parent2 = isCarrierStatus(finding.parent2_status);
+  if (!parent1 && !parent2) return null;
+  const label = parent1 && parent2 ? 'Both' : parent1 ? 'Parent 1' : 'Parent 2';
+  return (
+    <span
+      aria-label={`Carrier status: ${label}`}
+      className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-950"
+    >
+      <span
+        aria-hidden="true"
+        className="inline-flex h-3.5 w-3.5 items-center justify-center rounded-sm bg-amber-500 text-[9px] font-bold text-amber-950"
+      >
+        C
+      </span>
+      {label}
+    </span>
+  );
+}
+
 export default function ResultsSummary({
   result,
   token,
+  testedNegativeGenes = [],
+  busyChipKey = null,
+  disabled = false,
+  onRemoveTestedNegative,
 }: {
   result: OffspringRiskAssessmentResponse;
   token?: string | null;
+  testedNegativeGenes?: Array<{ parent: ParentId; gene: string }>;
+  busyChipKey?: string | null;
+  disabled?: boolean;
+  onRemoveTestedNegative?: (parent: ParentId, gene: string) => void;
 }) {
+  const [showAllFindings, setShowAllFindings] = useState(false);
   const [reportBusy, setReportBusy] = useState<'open' | 'download' | null>(
     null,
   );
@@ -161,7 +196,22 @@ export default function ResultsSummary({
       setExplainBusy(false);
     }
   };
-  const calculatedCount = getCalculatedFindings(result).length;
+  const calculatedFindings = getCalculatedFindings(result);
+  const sortedFindings = [...calculatedFindings].sort((a, b) => {
+    const aValue =
+      typeof a.calculation?.affected_probability === 'number'
+        ? a.calculation.affected_probability
+        : -1;
+    const bValue =
+      typeof b.calculation?.affected_probability === 'number'
+        ? b.calculation.affected_probability
+        : -1;
+    return bValue - aValue;
+  });
+  const visibleFindings = showAllFindings
+    ? sortedFindings
+    : sortedFindings.slice(0, 12);
+  const calculatedCount = calculatedFindings.length;
   const needsInfoCount = getNeedsInfoFindings(result).length;
   const uncertainCount =
     result.uncertain_variant_count ?? 0;
@@ -225,6 +275,40 @@ export default function ResultsSummary({
           </button>
         </div>
       </div>
+      {testedNegativeGenes.length > 0 && (
+        <div
+          className="flex flex-wrap items-center gap-2"
+          aria-label="Confirmed negative test results"
+        >
+          {testedNegativeGenes.map(({ parent, gene }) => {
+            const key = `${parent}:${gene}`;
+            const busy = busyChipKey === key;
+            return (
+              <span
+                key={key}
+                className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs text-amber-950"
+              >
+                <span>
+                  Negative test confirmed: {gene} · {PARENT_LABELS[parent]}
+                </span>
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => onRemoveTestedNegative?.(parent, gene)}
+                  aria-label={`Remove confirmed negative test for ${gene} for ${PARENT_LABELS[parent]}`}
+                  className="rounded px-0.5 leading-none text-amber-800 hover:text-red-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {busy ? (
+                    <Icon name="autorenew" className="animate-spin align-middle text-sm" />
+                  ) : (
+                    '✕'
+                  )}
+                </button>
+              </span>
+            );
+          })}
+        </div>
+      )}
       <p
         role="note"
         className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-2.5 text-sm text-amber-950"
@@ -232,6 +316,73 @@ export default function ResultsSummary({
         Research decision-support tool. Not a diagnosis; results should be
         reviewed by a clinical geneticist.
       </p>
+      {sortedFindings.length > 0 && (
+        <section
+          aria-labelledby="outcome-summary-heading"
+          className="rounded-lg border border-gray-200 bg-white p-4"
+        >
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <h3
+              id="outcome-summary-heading"
+              className="text-sm font-semibold text-gray-900"
+            >
+              Calculated findings by chance of an affected child
+            </h3>
+            <OutcomeLegend />
+          </div>
+          <ul className="flex gap-3 overflow-x-auto pb-2 print:flex-wrap print:overflow-visible">
+            {visibleFindings.map((finding, index) => {
+              const calc = finding.calculation;
+              const hasOutcome =
+                typeof calc?.affected_probability === 'number' ||
+                typeof calc?.carrier_probability === 'number' ||
+                typeof calc?.unaffected_probability === 'number';
+              return (
+                <li
+                  key={`${finding.finding_id}-${index}`}
+                  className="min-w-[220px] max-w-[250px] flex-none rounded-lg border border-gray-200 bg-gray-50 p-3"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-semibold text-gray-900">
+                        {finding.gene || 'Gene not assigned'}
+                      </p>
+                      <p className="truncate text-xs text-gray-600">
+                        {finding.condition || 'Condition not reported'}
+                      </p>
+                    </div>
+                    <CarrierBadge finding={finding} />
+                  </div>
+                  <div className="mt-2">
+                    {hasOutcome ? (
+                      <OutcomeBar
+                        affected={calc?.affected_probability}
+                        carrier={calc?.carrier_probability}
+                        unaffected={calc?.unaffected_probability}
+                      />
+                    ) : calc?.transmission_probability != null ? (
+                      <TransmissionBar value={calc.transmission_probability} />
+                    ) : (
+                      <p className="text-xs text-gray-600">
+                        Outcome probabilities not calculated.
+                      </p>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+          {sortedFindings.length > 12 && (
+            <button
+              type="button"
+              onClick={() => setShowAllFindings((value) => !value)}
+              className="mt-2 rounded-lg border border-gray-300 bg-white px-2.5 py-1.5 text-xs font-medium text-gray-800 hover:bg-gray-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            >
+              {showAllFindings ? 'Show fewer' : 'Show all'}
+            </button>
+          )}
+        </section>
+      )}
       {reportError && (
         <div
           role="alert"

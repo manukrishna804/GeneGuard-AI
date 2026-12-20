@@ -10,11 +10,11 @@ import {
   dedupeStrings,
   formatBp,
   formatCount,
-  formatProbability,
   getDiscussionPoints,
   getUncertainFindings,
   variantDisplayName,
 } from './format';
+import { AffectedEstimateBar } from './OutcomeViz';
 import { BulletList, Collapsible } from './ui';
 
 function humanizeSource(source: string | null | undefined): string {
@@ -173,8 +173,8 @@ function AdditionalEstimatesPanel({
                 <td className="px-3 py-2 text-gray-800">
                   {SCENARIO_LABELS[estimate.scenario] ?? 'Other scenario'}
                 </td>
-                <td className="whitespace-nowrap px-3 py-2 text-gray-900">
-                  {formatProbability(estimate.affected_probability)}
+                <td className="min-w-[190px] px-3 py-2 text-gray-900">
+                  <AffectedEstimateBar value={estimate.affected_probability} />
                 </td>
               </tr>
             ))}

@@ -85,10 +85,17 @@ export interface FindingVariant {
   evidence_sources?: string[];
 }
 export interface FindingCalculation {
+  parent1_genotype?: string | null;
+  parent2_genotype?: string | null;
+  genotype_probabilities?: Record<string, number> | null;
+  by_offspring_sex?: Record<string, Record<string, number>> | null;
   affected_probability?: number | null;
   carrier_probability?: number | null;
   unaffected_probability?: number | null;
   clinical_affected_probability?: number | null;
+  transmission_probability?: number | null;
+  assumptions?: string[];
+  trace?: string[];
 }
 export interface RiskFinding {
   finding_id: string;
@@ -96,6 +103,7 @@ export interface RiskFinding {
   gene?: string | null;
   condition?: string | null;
   inheritance?: string | null;
+  inheritance_source?: string | null;
   parent1_status?: string | null;
   parent2_status?: string | null;
   parent1_variants?: FindingVariant[];
