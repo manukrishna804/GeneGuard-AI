@@ -8,10 +8,13 @@ import type {
   Explanation,
   OffspringRiskAssessmentResponse,
 } from '../../types/consanguinity';
+import {
+  formatCount,
+  getCalculatedFindings,
+  getNeedsInfoFindings,
+} from './format';
 import { BulletList, Icon } from './ui';
-
 const REPORT_FILENAME = 'geneguard_module4_report.html';
-
 function apiErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof ConsanguinityApiError) {
     return error.message || fallback;
@@ -21,19 +24,25 @@ function apiErrorMessage(error: unknown, fallback: string): string {
   }
   return fallback;
 }
-
 function revokeLater(url: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
-
-export default function ReportActions({
+function SummaryCount({ label, value }: { label: string; value: number }) {
+  return (
+    <div>
+      <dt className="text-xs font-medium text-gray-600">{label}</dt>
+      <dd className="text-lg font-semibold text-gray-900">
+        {formatCount(value)}
+      </dd>
+    </div>
+  );
+}
+export default function ResultsSummary({
   result,
   token,
-  llmEnabled,
 }: {
   result: OffspringRiskAssessmentResponse;
   token?: string | null;
-  llmEnabled: boolean;
 }) {
   const [reportBusy, setReportBusy] = useState<'open' | 'download' | null>(
     null,
@@ -44,14 +53,12 @@ export default function ReportActions({
   const [explanation, setExplanation] = useState<Explanation | null>(null);
   const reportController = useRef<AbortController | null>(null);
   const explainController = useRef<AbortController | null>(null);
-
   useEffect(() => {
     return () => {
       reportController.current?.abort();
       explainController.current?.abort();
     };
   }, []);
-
   const handleOpenReport = async () => {
     if (reportBusy) return;
     reportController.current?.abort();
@@ -75,7 +82,9 @@ export default function ReportActions({
       anchor.remove();
       revokeLater(url);
     } catch (error) {
-      if (!(error instanceof ConsanguinityApiError && error.kind === 'aborted')) {
+      if (
+        !(error instanceof ConsanguinityApiError && error.kind === 'aborted')
+      ) {
         setReportError(
           apiErrorMessage(error, 'Report could not be generated.'),
         );
@@ -87,7 +96,6 @@ export default function ReportActions({
       setReportBusy(null);
     }
   };
-
   const handleDownloadReport = async () => {
     if (reportBusy) return;
     reportController.current?.abort();
@@ -111,7 +119,9 @@ export default function ReportActions({
       anchor.remove();
       revokeLater(url);
     } catch (error) {
-      if (!(error instanceof ConsanguinityApiError && error.kind === 'aborted')) {
+      if (
+        !(error instanceof ConsanguinityApiError && error.kind === 'aborted')
+      ) {
         setReportError(
           apiErrorMessage(error, 'Report could not be downloaded.'),
         );
@@ -123,7 +133,6 @@ export default function ReportActions({
       setReportBusy(null);
     }
   };
-
   const handleExplain = async () => {
     if (explainBusy) return;
     explainController.current?.abort();
@@ -138,7 +147,9 @@ export default function ReportActions({
       });
       setExplanation(response);
     } catch (error) {
-      if (!(error instanceof ConsanguinityApiError && error.kind === 'aborted')) {
+      if (
+        !(error instanceof ConsanguinityApiError && error.kind === 'aborted')
+      ) {
         setExplainError(
           apiErrorMessage(error, 'Summary could not be generated.'),
         );
@@ -150,82 +161,81 @@ export default function ReportActions({
       setExplainBusy(false);
     }
   };
-
-  const summaryLabel =
-    explanation?.method === 'llm'
-      ? 'AI-generated summary (verify against the detailed results)'
-      : 'Automatically generated summary';
-
+  const calculatedCount = getCalculatedFindings(result).length;
+  const needsInfoCount = getNeedsInfoFindings(result).length;
+  const uncertainCount =
+    result.uncertain_variant_count ?? 0;
+  const buttonClass =
+    'inline-flex items-center gap-1.5 rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-900 hover:bg-gray-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60';
+  const primaryButtonClass =
+    'inline-flex items-center gap-1.5 rounded-lg bg-gray-900 px-3 py-1.5 text-sm font-medium text-white hover:bg-gray-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60';
   return (
-    <section
-      aria-label="Report and summary actions"
-      className="rounded-xl border border-gray-200 bg-white p-6 shadow-sm"
-    >
-      <h3 className="mb-1 flex items-center gap-2 text-lg font-semibold text-gray-900">
-        <Icon name="description" className="text-primary" />
-        Reports and summaries
-      </h3>
-      <p className="mb-5 text-sm text-gray-600">
-        The HTML report is rendered by the server from this response. It is
-        separate from the results below and does not replace them.
-      </p>
-
-      <div className="flex flex-wrap gap-3">
-        <button
-          type="button"
-          onClick={handleOpenReport}
-          disabled={reportBusy !== null}
-          className="inline-flex items-center gap-2 rounded-lg bg-gray-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-gray-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60"
-        >
-          <Icon
-            name={reportBusy === 'open' ? 'autorenew' : 'open_in_new'}
-            className={reportBusy === 'open' ? 'animate-spin' : ''}
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-gray-200 bg-white px-4 py-3">
+        <dl className="flex flex-wrap gap-x-6 gap-y-2">
+          <SummaryCount label="Calculated findings" value={calculatedCount} />
+          <SummaryCount label="Needs more information" value={needsInfoCount} />
+          <SummaryCount
+            label="Uncertain variants excluded"
+            value={uncertainCount}
           />
-          {reportBusy === 'open' ? 'Preparing report…' : 'Open report in new tab'}
-        </button>
-        <button
-          type="button"
-          onClick={handleDownloadReport}
-          disabled={reportBusy !== null}
-          className="inline-flex items-center gap-2 rounded-lg border border-gray-300 bg-white px-4 py-2.5 text-sm font-medium text-gray-900 hover:bg-gray-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60"
-        >
-          <Icon
-            name={reportBusy === 'download' ? 'autorenew' : 'download'}
-            className={reportBusy === 'download' ? 'animate-spin' : ''}
-          />
-          {reportBusy === 'download'
-            ? 'Preparing download…'
-            : 'Download HTML report'}
-        </button>
-        {llmEnabled && (
+        </dl>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={handleOpenReport}
+            disabled={reportBusy !== null}
+            className={primaryButtonClass}
+          >
+            <Icon
+              name={reportBusy === 'open' ? 'autorenew' : 'open_in_new'}
+              className={reportBusy === 'open' ? 'animate-spin text-base' : 'text-base'}
+            />
+            {reportBusy === 'open' ? 'Preparing report…' : 'Open report'}
+          </button>
+          <button
+            type="button"
+            onClick={handleDownloadReport}
+            disabled={reportBusy !== null}
+            className={buttonClass}
+          >
+            <Icon
+              name={reportBusy === 'download' ? 'autorenew' : 'download'}
+              className={
+                reportBusy === 'download'
+                  ? 'animate-spin text-base'
+                  : 'text-base'
+              }
+            />
+            {reportBusy === 'download'
+              ? 'Preparing download…'
+              : 'Download report'}
+          </button>
           <button
             type="button"
             onClick={handleExplain}
             disabled={explainBusy}
-            className="inline-flex items-center gap-2 rounded-lg border border-violet-300 bg-violet-50 px-4 py-2.5 text-sm font-medium text-violet-900 hover:bg-violet-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-700 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60"
+            className={buttonClass}
           >
             <Icon
               name={explainBusy ? 'autorenew' : 'auto_awesome'}
-              className={explainBusy ? 'animate-spin' : ''}
+              className={explainBusy ? 'animate-spin text-base' : 'text-base'}
             />
-            {explainBusy
-              ? 'Generating summary…'
-              : 'Generate plain-language summary'}
+            {explainBusy ? 'Generating summary…' : 'Plain-language summary'}
           </button>
-        )}
+        </div>
       </div>
-
-      {!llmEnabled && (
-        <p className="mt-3 text-xs text-gray-600">
-          Plain-language AI summarization is disabled by the server
-          configuration, so the summary control is hidden.
-        </p>
-      )}
-
+      <p
+        role="note"
+        className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-2.5 text-sm text-amber-950"
+      >
+        Research decision-support tool. Not a diagnosis; results should be
+        reviewed by a clinical geneticist.
+      </p>
       {reportError && (
         <div
           role="alert"
-          className="mt-4 flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800"
+          className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800"
         >
           <Icon name="error" className="text-base" />
           <span>{reportError}</span>
@@ -234,56 +244,35 @@ export default function ReportActions({
       {explainError && (
         <div
           role="alert"
-          className="mt-4 flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800"
+          className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800"
         >
           <Icon name="error" className="text-base" />
           <span>{explainError}</span>
         </div>
       )}
-
       {explanation && (
-        <div className="mt-5 rounded-lg border border-violet-200 bg-violet-50 p-4">
-          <div className="mb-2 flex flex-wrap items-center gap-2">
-            <h4 className="text-sm font-semibold text-violet-950">
-              {summaryLabel}
-            </h4>
-            <span className="rounded-full border border-violet-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-violet-900">
-              {explanation.method === 'llm' ? 'LLM output' : 'Template output'}
-            </span>
-            {!explanation.validated && (
-              <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
-                Validation problems reported
-              </span>
-            )}
-          </div>
-          <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-gray-900">
+        <div className="rounded-lg border border-violet-200 bg-violet-50 p-4 text-sm text-violet-950">
+          <p className="font-semibold">
+            {explanation.method === 'llm'
+              ? 'AI-generated summary (verify against the detailed results)'
+              : 'Plain-language summary'}
+          </p>
+          <p className="mt-1 whitespace-pre-wrap break-words">
             {explanation.text}
           </p>
           {explanation.problems && explanation.problems.length > 0 && (
-            <div className="mt-3">
-              <p className="text-xs font-semibold text-amber-950">
-                Validation problems:
-              </p>
-              <BulletList
-                items={explanation.problems}
-                className="mt-1 text-amber-950"
-              />
+            <div className="mt-2">
+              <p className="text-xs font-semibold">Validation notes</p>
+              <BulletList items={explanation.problems} className="mt-1" />
             </div>
           )}
           {explanation.provider_error && (
-            <p
-              role="status"
-              className="mt-3 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950"
-            >
+            <p role="status" className="mt-2 text-xs">
               Provider notice: {explanation.provider_error}
             </p>
           )}
-          <p className="mt-3 text-xs text-violet-900">
-            This summary is an aid only. Verify all statements against the
-            detailed results and review them with a clinical geneticist.
-          </p>
         </div>
       )}
-    </section>
+    </div>
   );
 }

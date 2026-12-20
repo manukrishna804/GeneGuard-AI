@@ -4,23 +4,19 @@ import type {
   OffspringRiskAssessmentResponse,
   ParentId,
 } from '../types/consanguinity';
-
 export const CONSANGUINITY_API_BASE = '/api/v1/consanguinity';
-
 export type ApiErrorKind =
   | 'validation'
   | 'too_large'
   | 'server'
   | 'network'
   | 'aborted';
-
 export class ConsanguinityApiError extends Error {
   readonly kind: ApiErrorKind;
   readonly status: number | null;
   readonly detail?: string;
   readonly parent?: ParentId;
   readonly field?: string;
-
   constructor(init: {
     kind: ApiErrorKind;
     message: string;
@@ -38,22 +34,18 @@ export class ConsanguinityApiError extends Error {
     this.field = init.field;
   }
 }
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
-
 export function isAbortError(error: unknown): boolean {
   if (error instanceof DOMException && error.name === 'AbortError') {
     return true;
   }
   return error instanceof Error && error.name === 'AbortError';
 }
-
 function authHeaders(token?: string | null): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
-
 function normalizeDetail(raw: unknown): string | undefined {
   if (typeof raw === 'string') {
     const trimmed = raw.trim();
@@ -75,13 +67,11 @@ function normalizeDetail(raw: unknown): string | undefined {
   }
   return undefined;
 }
-
 interface ErrorPayload {
   detail?: string;
   parent?: ParentId;
   field?: string;
 }
-
 async function readErrorPayload(response: Response): Promise<ErrorPayload> {
   try {
     const text = await response.text();
@@ -114,7 +104,6 @@ async function readErrorPayload(response: Response): Promise<ErrorPayload> {
     return {};
   }
 }
-
 async function raiseHttpError(
   response: Response,
   options: { serverFallback: string; validationFallback: string },
@@ -122,7 +111,6 @@ async function raiseHttpError(
   const payload = await readErrorPayload(response);
   const status = response.status;
   const detail = payload.detail;
-
   if (status === 413) {
     throw new ConsanguinityApiError({
       kind: 'too_large',
@@ -135,7 +123,6 @@ async function raiseHttpError(
         'The file or request is too large to process.',
     });
   }
-
   if (status === 422) {
     throw new ConsanguinityApiError({
       kind: 'validation',
@@ -146,7 +133,6 @@ async function raiseHttpError(
       message: detail ?? options.validationFallback,
     });
   }
-
   if (status >= 500) {
     throw new ConsanguinityApiError({
       kind: 'server',
@@ -155,7 +141,6 @@ async function raiseHttpError(
       message: options.serverFallback,
     });
   }
-
   throw new ConsanguinityApiError({
     kind: 'server',
     status,
@@ -163,7 +148,6 @@ async function raiseHttpError(
     message: detail ?? options.serverFallback,
   });
 }
-
 function mapTransportError(
   error: unknown,
   fallbackMessage: string,
@@ -184,7 +168,6 @@ function mapTransportError(
     detail: error instanceof Error ? error.message : undefined,
   });
 }
-
 export async function fetchAnnotationStatus(
   options: { token?: string | null; signal?: AbortSignal } = {},
 ): Promise<AnnotationStatusResponse> {
@@ -212,7 +195,6 @@ export async function fetchAnnotationStatus(
     throw mapTransportError(error, 'Unable to reach the annotation status service.');
   }
 }
-
 export async function assessVcf(
   formData: FormData,
   options: { token?: string | null; signal?: AbortSignal } = {},
@@ -226,7 +208,7 @@ export async function assessVcf(
     });
     if (!response.ok) {
       await raiseHttpError(response, {
-        serverFallback: 'Assessment failed',
+        serverFallback: 'Assessment failed due to an internal error.',
         validationFallback: 'The assessment request was invalid.',
       });
     }
@@ -234,7 +216,7 @@ export async function assessVcf(
     if (!isRecord(data)) {
       throw new ConsanguinityApiError({
         kind: 'server',
-        message: 'Assessment failed',
+        message: 'Assessment failed due to an internal error.',
       });
     }
     return data as unknown as OffspringRiskAssessmentResponse;
@@ -242,7 +224,6 @@ export async function assessVcf(
     throw mapTransportError(error, 'Unable to reach the assessment service.');
   }
 }
-
 async function postAssessmentJson(
   path: string,
   payload: OffspringRiskAssessmentResponse,
@@ -275,7 +256,6 @@ async function postAssessmentJson(
     throw mapTransportError(error, options.networkMessage);
   }
 }
-
 export async function fetchReportBlob(
   payload: OffspringRiskAssessmentResponse,
   options: {
@@ -305,7 +285,6 @@ export async function fetchReportBlob(
     throw mapTransportError(error, 'Report could not be generated.');
   }
 }
-
 export async function fetchExplanation(
   payload: OffspringRiskAssessmentResponse,
   options: { token?: string | null; signal?: AbortSignal } = {},

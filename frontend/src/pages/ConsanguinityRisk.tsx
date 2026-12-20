@@ -6,9 +6,13 @@ import {
   isAbortError,
 } from '../api/consanguinity';
 import { useAuth } from '../context/AuthContext';
-import AnnotationStatusBanner from '../components/consanguinity/AnnotationStatusBanner';
-import AssessmentForm from '../components/consanguinity/AssessmentForm';
-import ResultsView from '../components/consanguinity/ResultsView';
+import FindingsTable from '../components/consanguinity/FindingsTable';
+import NeedsInfoList from '../components/consanguinity/NeedsInfoList';
+import OptionalInfo from '../components/consanguinity/OptionalInfo';
+import ResultsSummary from '../components/consanguinity/ResultsSummary';
+import SecondaryPanels from '../components/consanguinity/SecondaryPanels';
+import UploadForm from '../components/consanguinity/UploadForm';
+import { getCalculatedFindings, getNeedsInfoFindings } from '../components/consanguinity/format';
 import { Icon } from '../components/consanguinity/ui';
 import {
   DEFAULT_MAX_VCF_MB,
@@ -16,14 +20,13 @@ import {
   parentFromError,
   validateAssessmentInput,
 } from '../components/consanguinity/validation';
+import type { VcfFilePair } from '../components/consanguinity/validation';
 import type {
   AnnotationStatusResponse,
   AssessmentFormValues,
-  FamilyHistoryFormEntry,
   FieldErrors,
   OffspringRiskAssessmentResponse,
   ParentId,
-  PreviousChildFormEntry,
 } from '../types/consanguinity';
 
 function createInitialForm(): AssessmentFormValues {
@@ -37,16 +40,7 @@ function createInitialForm(): AssessmentFormValues {
     parent2TestedNegativeGenes: '',
     population: '',
     familyHistory: [],
-    previousChildren: [],
-    penetrance: '',
-    computeRoh: true,
-    rohMinLengthMb: '1.0',
-    rohMinSites: '25',
-    requirePass: true,
-    minDepth: '',
-    minGenotypeQuality: '',
-    parent1Sample: '',
-    parent2Sample: '',
+    previousChild: { enabled: false, condition: '', gene: '', genetically_confirmed: 'unknown' },
   };
 }
 
@@ -56,48 +50,51 @@ interface SubmitMapping {
   fieldErrors: FieldErrors;
 }
 
+function serverFieldKey(message: string, parent: ParentId | undefined): string | undefined {
+  const lowered = message.toLowerCase();
+  const mappings: Array<[string, string]> = [
+    ['parent1_tested_negative_genes', 'parent1TestedNegativeGenes'],
+    ['parent2_tested_negative_genes', 'parent2TestedNegativeGenes'],
+    ['parent1_vcf', 'parent1_vcf'],
+    ['parent2_vcf', 'parent2_vcf'],
+    ['family_history', 'familyHistory'],
+    ['previous_children', 'previousChild'],
+    ['relationship_notes', 'relationshipNotes'],
+    ['user_inbreeding_coefficient', 'userInbreedingCoefficient'],
+    ['population', 'population'],
+  ];
+  for (const [needle, key] of mappings) {
+    if (lowered.includes(needle)) return key;
+  }
+  return parent ? `${parent}_vcf` : undefined;
+}
+
 function mapSubmitError(error: unknown): SubmitMapping {
   if (error instanceof ConsanguinityApiError) {
     if (error.kind === 'network') {
       return {
-        message:
-          'Unable to reach the assessment service. Check your connection and try again.',
+        message: 'Unable to reach the assessment service.',
         retryable: true,
         fieldErrors: {},
       };
     }
-    if (error.kind === 'too_large') {
-      const parent = parentFromError(error.parent, error.detail ?? error.message);
+    const detail = error.detail ?? error.message;
+    if (error.kind === 'too_large' || error.kind === 'validation') {
+      const parent = parentFromError(error.parent, detail);
+      const key = serverFieldKey(detail, parent) ?? error.field;
       const fieldErrors: FieldErrors = {};
-      if (parent) {
-        fieldErrors[`${parent}_vcf`] = error.message;
-      }
-      return {
-        message: error.detail ?? error.message,
-        retryable: false,
-        fieldErrors,
-      };
+      if (key) fieldErrors[key] = detail;
+      return { message: detail, retryable: false, fieldErrors };
     }
-    if (error.kind === 'validation') {
-      const parent = parentFromError(error.parent, error.detail ?? error.message);
-      const fieldErrors: FieldErrors = {};
-      if (parent) {
-        fieldErrors[`${parent}_vcf`] = error.message;
-      }
-      return {
-        message: error.message,
-        retryable: false,
-        fieldErrors,
-      };
-    }
+    const isServerError = error.status === 500 || error.status === null;
     return {
-      message: error.status === 500 ? 'Assessment failed' : error.message,
-      retryable: error.status === 500 || error.status === null,
+      message: isServerError ? 'Assessment failed due to an internal error.' : error.message,
+      retryable: isServerError,
       fieldErrors: {},
     };
   }
   return {
-    message: 'Assessment failed',
+    message: 'Assessment failed due to an internal error.',
     retryable: true,
     fieldErrors: {},
   };
@@ -105,24 +102,15 @@ function mapSubmitError(error: unknown): SubmitMapping {
 
 export default function ConsanguinityRisk() {
   const { token } = useAuth();
-  const [annotationStatus, setAnnotationStatus] =
-    useState<AnnotationStatusResponse | null>(null);
-  const [statusLoading, setStatusLoading] = useState(true);
-  const [statusError, setStatusError] = useState('');
-
+  const [annotationStatus, setAnnotationStatus] = useState<AnnotationStatusResponse | null>(null);
   const [form, setForm] = useState<AssessmentFormValues>(createInitialForm);
-  const [files, setFiles] = useState<{
-    parent1: File | null;
-    parent2: File | null;
-  }>({ parent1: null, parent2: null });
+  const [files, setFiles] = useState<VcfFilePair>({ parent1: null, parent2: null });
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
-
   const [loading, setLoading] = useState(false);
   const [submitError, setSubmitError] = useState('');
   const [retryable, setRetryable] = useState(false);
   const [notice, setNotice] = useState('');
-  const [result, setResult] =
-    useState<OffspringRiskAssessmentResponse | null>(null);
+  const [result, setResult] = useState<OffspringRiskAssessmentResponse | null>(null);
   const [resultRun, setResultRun] = useState(0);
   const submitController = useRef<AbortController | null>(null);
 
@@ -137,25 +125,11 @@ export default function ConsanguinityRisk() {
     const controller = new AbortController();
     fetchAnnotationStatus({ token, signal: controller.signal })
       .then((data) => {
-        if (!controller.signal.aborted) {
-          setAnnotationStatus(data);
-          setStatusError('');
-        }
+        if (!controller.signal.aborted) setAnnotationStatus(data);
       })
       .catch((error: unknown) => {
-        if (controller.signal.aborted || isAbortError(error)) {
-          return;
-        }
-        setStatusError(
-          error instanceof ConsanguinityApiError
-            ? error.message
-            : 'Unable to load annotation status.',
-        );
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) {
-          setStatusLoading(false);
-        }
+        // Status loading failures stay silent; submission errors appear near the form.
+        if (controller.signal.aborted || isAbortError(error)) return;
       });
     return () => controller.abort();
   }, [token]);
@@ -166,10 +140,7 @@ export default function ConsanguinityRisk() {
     };
   }, []);
 
-  const refreshErrorsIfNeeded = (
-    nextForm: AssessmentFormValues,
-    nextFiles: { parent1: File | null; parent2: File | null },
-  ) => {
+  const refreshErrorsIfNeeded = (nextForm: AssessmentFormValues, nextFiles: VcfFilePair) => {
     if (Object.keys(fieldErrors).length > 0) {
       setFieldErrors(validateAssessmentInput(nextFiles, nextForm, maxVcfMb));
     }
@@ -188,22 +159,6 @@ export default function ConsanguinityRisk() {
     refreshErrorsIfNeeded(nextForm, files);
   };
 
-  const handleFamilyHistoryChange = (entries: FamilyHistoryFormEntry[]) => {
-    const nextForm = { ...form, familyHistory: entries };
-    setForm(nextForm);
-    clearMessages();
-    refreshErrorsIfNeeded(nextForm, files);
-  };
-
-  const handlePreviousChildrenChange = (
-    entries: PreviousChildFormEntry[],
-  ) => {
-    const nextForm = { ...form, previousChildren: entries };
-    setForm(nextForm);
-    clearMessages();
-    refreshErrorsIfNeeded(nextForm, files);
-  };
-
   const handleFileChange = (parent: ParentId, file: File | null) => {
     const nextFiles = { ...files, [parent]: file };
     setFiles(nextFiles);
@@ -211,52 +166,37 @@ export default function ConsanguinityRisk() {
     refreshErrorsIfNeeded(form, nextFiles);
   };
 
-  const handleCancel = () => {
-    submitController.current?.abort();
-  };
+  const handleCancel = () => submitController.current?.abort();
 
   const handleSubmit = async () => {
-    if (loading) {
-      return;
-    }
+    if (loading) return;
     const errors = validateAssessmentInput(files, form, maxVcfMb);
     const errorCount = Object.keys(errors).length;
     if (errorCount > 0) {
       setFieldErrors(errors);
-      setSubmitError(
-        `Please correct the highlighted fields (${errorCount}) before submitting.`,
-      );
+      setSubmitError(`Please correct the highlighted fields (${errorCount}) before submitting.`);
       setRetryable(false);
       setNotice('');
       return;
     }
-    if (!files.parent1 || !files.parent2) {
-      return;
-    }
+    if (!files.parent1 || !files.parent2) return;
 
     submitController.current?.abort();
     const controller = new AbortController();
     submitController.current = controller;
-
     setLoading(true);
     setFieldErrors({});
     setSubmitError('');
     setRetryable(false);
     setNotice('');
     setResult(null);
-
     try {
       const formData = buildAssessmentFormData(
         { parent1: files.parent1, parent2: files.parent2 },
         form,
       );
-      const data = await assessVcf(formData, {
-        token,
-        signal: controller.signal,
-      });
-      if (controller.signal.aborted) {
-        return;
-      }
+      const data = await assessVcf(formData, { token, signal: controller.signal });
+      if (controller.signal.aborted) return;
       setResult(data);
       setResultRun((value) => value + 1);
     } catch (error) {
@@ -280,89 +220,89 @@ export default function ConsanguinityRisk() {
     }
   };
 
+  const annotationWarning =
+    annotationStatus?.source === 'none'
+      ? 'No variant annotation source is configured on the server; variants cannot be classified.'
+      : annotationStatus?.source === 'live_clinvar'
+        ? 'Live ClinVar matching is enabled, but matches are unverified.'
+        : '';
+  const populationEnabled = Boolean(annotationStatus?.carrier_frequencies?.configured);
+  const calculatedFindings = result ? getCalculatedFindings(result) : [];
+  const needsInfoFindings = result ? getNeedsInfoFindings(result) : [];
+
   return (
-    <div className="flex h-full flex-col gap-6 pb-10">
+    <div className="flex h-full flex-col gap-5 pb-10">
       <div>
-        <div className="flex flex-wrap items-center gap-2">
-          <h1 className="text-3xl font-bold text-gray-900">
-            Consanguinity Risk
-          </h1>
-          <span className="flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-amber-900">
-            <Icon name="science" className="text-sm" />
-            Research use only
-          </span>
-        </div>
-        <p className="mt-2 max-w-4xl text-gray-600">
+        <h1 className="text-2xl font-bold text-gray-900">Consanguinity Risk</h1>
+        <p className="mt-1 max-w-4xl text-sm text-gray-600">
           Assess potential offspring genetic risks from two parental VCF files,
-          reported parental relatedness, structured family history, and
-          optional advanced filtering. Results are decision support only and
-          must be reviewed with a clinical geneticist.
+          reported relatedness, and optional clinical information. Results are
+          decision support only and must be reviewed with a clinical geneticist.
         </p>
       </div>
-
-      <AnnotationStatusBanner
-        status={annotationStatus}
-        loading={statusLoading}
-        error={statusError}
-      />
-
-      <main className="space-y-6">
-        {submitError && (
-          <div
-            role="alert"
-            className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-red-200 bg-red-50 p-4 text-red-800"
-          >
-            <div className="flex min-w-0 items-start gap-3">
-              <Icon name="error" className="text-red-600" />
-              <div>
-                <strong className="block font-semibold">
-                  Assessment Error
-                </strong>
-                <p className="mt-1 break-words text-sm">{submitError}</p>
-              </div>
-            </div>
-            {retryable && !loading && (
-              <button
-                type="button"
-                onClick={handleSubmit}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-white px-3 py-2 text-sm font-medium text-red-800 hover:bg-red-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
-              >
-                <Icon name="refresh" className="text-base" />
-                Retry assessment
-              </button>
-            )}
-          </div>
-        )}
-
-        <div aria-live="polite" role="status">
-          {notice && (
-            <p className="rounded-xl border border-gray-300 bg-gray-50 p-3 text-sm text-gray-800">
-              {notice}
-            </p>
-          )}
-        </div>
-
-        <AssessmentForm
+      {annotationWarning && (
+        <p
+          role="alert"
+          className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-4 py-2.5 text-sm text-amber-950"
+        >
+          <Icon name="warning" className="text-base text-amber-700" />
+          <span>{annotationWarning}</span>
+        </p>
+      )}
+      <main className="space-y-5">
+        <UploadForm
           form={form}
           files={files}
           errors={fieldErrors}
           maxVcfMb={maxVcfMb}
           loading={loading}
+          submitError={submitError}
+          retryable={retryable}
+          notice={notice}
           onFormChange={handleFormChange}
-          onFamilyHistoryChange={handleFamilyHistoryChange}
-          onPreviousChildrenChange={handlePreviousChildrenChange}
           onFileChange={handleFileChange}
           onSubmit={handleSubmit}
+          onRetry={handleSubmit}
           onCancel={handleCancel}
-        />
-
-        {result && (
-          <ResultsView
-            key={resultRun}
-            result={result}
-            token={token}
-            llmEnabled={Boolean(annotationStatus?.llm_enabled)}
+        >
+          <OptionalInfo
+            form={form}
+            errors={fieldErrors}
+            populationEnabled={populationEnabled}
+            disabled={loading}
+            onFormChange={handleFormChange}
           />
+        </UploadForm>
+        {result && (
+          <section key={resultRun} aria-labelledby="results-heading" className="space-y-5">
+            <h2 id="results-heading" className="text-xl font-semibold text-gray-900">
+              Results
+            </h2>
+            <ResultsSummary result={result} token={token} />
+            {calculatedFindings.length > 0 ? (
+              <FindingsTable findings={calculatedFindings} />
+            ) : (
+              <section
+                aria-labelledby="empty-results-heading"
+                className="rounded-lg border border-sky-200 bg-sky-50 p-4 text-sky-950"
+              >
+                <h3 id="empty-results-heading" className="text-lg font-semibold">
+                  No findings could be calculated
+                </h3>
+                <p className="mt-1 text-sm">
+                  The absence of findings does not mean the absence of risk.
+                </p>
+                {needsInfoFindings.length > 0 && (
+                  <p className="mt-1 text-sm">
+                    Reasons that prevented calculation are listed under Needs
+                    more information below.
+                  </p>
+                )}
+              </section>
+            )}
+            {needsInfoFindings.length > 0 && <NeedsInfoList findings={needsInfoFindings} />}
+            <SecondaryPanels result={result} />
+          </section>
         )}
       </main>
     </div>

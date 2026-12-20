@@ -1,0 +1,3 @@
+gene,population,carrier_frequency,source,version,detection_rate,note
+DEMOAR3,Demo,0.04,Synthetic demo value,v1,,Not a real frequency
+DEMOAR2,Demo,0.02,Synthetic demo value,v1,0.9,Not a real frequency
