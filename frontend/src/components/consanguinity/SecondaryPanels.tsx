@@ -6,6 +6,7 @@ import type {
 } from '../../types/consanguinity';
 import {
   PARENT_LABELS,
+  buildDataSourcesAttribution,
   dedupeStrings,
   formatBackendText,
   formatBp,
@@ -351,7 +352,13 @@ function ParentFileSummary({
   );
 }
 
-function MethodPanel({ result }: { result: OffspringRiskAssessmentResponse }) {
+function MethodPanel({
+  result,
+  indexedAt,
+}: {
+  result: OffspringRiskAssessmentResponse;
+  indexedAt?: string | null;
+}) {
   const limitations = dedupeStrings(result.limitations).map(formatBackendText);
   const warnings = groupWarnings(result.warnings ?? []);
   const parseSummaries = result.parsing_summaries ?? [];
@@ -415,6 +422,14 @@ function MethodPanel({ result }: { result: OffspringRiskAssessmentResponse }) {
             </ul>
           </div>
         )}
+        <div>
+          <h4 className="mb-1 text-sm font-semibold text-gray-900">
+            Data sources
+          </h4>
+          <p className="text-xs text-gray-700">
+            {buildDataSourcesAttribution(indexedAt)}
+          </p>
+        </div>
       </div>
     </Collapsible>
   );
@@ -422,8 +437,10 @@ function MethodPanel({ result }: { result: OffspringRiskAssessmentResponse }) {
 
 export default function SecondaryPanels({
   result,
+  indexedAt,
 }: {
   result: OffspringRiskAssessmentResponse;
+  indexedAt?: string | null;
 }) {
   return (
     <div className="space-y-4">
@@ -431,7 +448,7 @@ export default function SecondaryPanels({
       <ContextNotices result={result} />
       <AdditionalEstimatesPanel result={result} />
       <ClinicalDiscussionPanel result={result} />
-      <MethodPanel result={result} />
+      <MethodPanel result={result} indexedAt={indexedAt} />
     </div>
   );
 }

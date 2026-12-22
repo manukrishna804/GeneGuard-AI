@@ -555,3 +555,90 @@ def test_provider_registry_and_enabled_flag(
         explanation_module.get_llm_provider(), NullProvider
     )
     assert is_llm_enabled() is False
+
+def test_template_explanation_deduplicates_uncertain_variants_and_formats_ids() -> None:
+    variant_id = "13:20189344:g:t"
+
+    def uncertain_finding(
+        finding_id: str,
+        parent: str,
+    ) -> RiskFinding:
+        variant = FindingVariant(
+            variant_id=variant_id,
+            gene="GENE_X",
+            variant_name="secret-uncertain-name",
+            classification=VariantClassification.VUS,
+            zygosity=Zygosity.HETEROZYGOUS,
+            condition="Example condition",
+            inheritance="autosomal_recessive",
+        )
+        return RiskFinding(
+            finding_id=finding_id,
+            finding_type=FindingType.UNCERTAIN_VARIANT,
+            gene="GENE_X",
+            condition="Example condition",
+            inheritance="autosomal_recessive",
+            parent1_variants=[variant] if parent == "parent1" else [],
+            parent2_variants=[variant] if parent == "parent2" else [],
+            eligibility=FindingEligibility.EXCLUDED,
+            reason_code=EligibilityReason.UNCERTAIN_CLASSIFICATION,
+            reason="Uncertain classification reason text.",
+        )
+
+    response = OffspringRiskAssessmentResponse(
+        status="completed",
+        findings=[
+            uncertain_finding(
+                "vus-parent1",
+                "parent1",
+            ),
+            uncertain_finding(
+                "vus-parent2",
+                "parent2",
+            ),
+        ],
+        uncertain_variant_count=2,
+    )
+    fact_sheet = build_fact_sheet(response)
+    text = template_explanation(fact_sheet)
+
+    assert text.count("13:20189344 G>T") == 1
+    assert "13:20189344:g:t" not in text
+    assert (
+        "GENE_X (Example condition) variant 13:20189344 G>T "
+        "(both parents) was not "
+        "included in calculated results (excluded): "
+        "Uncertain classification reason text."
+    ) in text
+    assert text.count("was not included in calculated results") == 1
+    assert "parent1" not in text.lower()
+    assert "parent2" not in text.lower()
+    assert CLOSING_SENTENCE in text
+
+    validation = validate_explanation(text, fact_sheet)
+    assert validation == ValidationResult(ok=True, problems=[])
+
+    dumped = fact_sheet.model_dump_json()
+    _, user_prompt = build_prompts(fact_sheet)
+    assert "13:20189344" not in dumped
+    assert "13:20189344" not in user_prompt
+    assert "secret-uncertain-name" not in dumped
+    assert "secret-uncertain-name" not in user_prompt
+    assert "GENE_X variant" not in dumped
+    assert "GENE_X variant" not in user_prompt
+    # Validation remains closed to terms absent from the response facts.
+    invented = validate_explanation(
+        "FAKE_GENE is discussed in this explanation.",
+        fact_sheet,
+    )
+    assert invented.ok is False
+
+
+def test_template_explanation_humanizes_enum_tokens() -> None:
+    response = _base_response()
+    fact_sheet = build_fact_sheet(response)
+    text = template_explanation(fact_sheet)
+    assert "under autosomal recessive inheritance" in text
+    assert "reported classification: pathogenic" in text.lower()
+    assert "autosomal_recessive" not in text
+    assert validate_explanation(text, fact_sheet).ok is True

@@ -448,7 +448,10 @@ export default function ConsanguinityRisk() {
                 onConfirmAll={handleConfirmAll}
               />
             )}
-            <SecondaryPanels result={result} />
+            <SecondaryPanels
+              result={result}
+              indexedAt={annotationStatus?.indexed_at ?? null}
+            />
           </section>
         )}
       </main>

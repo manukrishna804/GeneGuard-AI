@@ -191,6 +191,7 @@ export interface CarrierFrequencyStatus {
 export interface AnnotationStatusResponse {
   configured: boolean;
   source: 'offline_index' | 'live_clinvar' | 'none';
+  indexed_at?: string | null;
   default_assembly: string;
   max_vcf_mb: number;
   carrier_frequencies?: CarrierFrequencyStatus;

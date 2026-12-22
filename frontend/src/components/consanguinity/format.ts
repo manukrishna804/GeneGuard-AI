@@ -144,6 +144,8 @@ const ENUM_LABELS: Record<string, string> = {
   other: 'Other',
   tested_negative: 'Tested negative (reference)',
   not_detected: 'Not detected (not established)',
+  uncertain_variant_only: 'Only an uncertain variant detected',
+  has_qualifying_variant: 'Has qualifying variant',
   unaffected: 'Unaffected (reference)',
   carrier: 'Carrier',
   affected: 'Affected',
@@ -186,6 +188,32 @@ export function formatBackendText(text: string | null | undefined): string {
   return text.replace(/\b(?:[a-z][a-z0-9]*(?:_[a-z0-9]+)+|vus)\b/g, (token) =>
     hasEnumLabel(token) ? formatEnumLabel(token, { inline: true }) : token,
   );
+}
+
+export const DATA_SOURCES_ATTRIBUTION_PREFIX =
+  'Variant classifications and review status: ClinVar (NCBI), https://www.ncbi.nlm.nih.gov/clinvar/. Disease and inheritance information: Orphadata, Orphanet (INSERM), licensed CC BY 4.0, https://www.orphadata.com.';
+
+export const DATA_SOURCES_VERIFICATION_SENTENCE =
+  'Classifications change over time; verify against the current database before clinical use.';
+
+export function formatIndexedAtDate(
+  value: string | null | undefined,
+): string | null {
+  const raw = value?.trim() ?? '';
+  if (!raw) return null;
+  const match = raw.match(/^(\d{4}-\d{2}-\d{2})/);
+  return match ? match[1] : null;
+}
+
+/** Build the fixed data-sources attribution shown in the Method panel. */
+export function buildDataSourcesAttribution(
+  indexedAt?: string | null,
+): string {
+  const date = formatIndexedAtDate(indexedAt);
+  const indexSentence = date
+    ? `Data are taken from a local index built on ${date}.`
+    : 'Data are taken from a local index.';
+  return `${DATA_SOURCES_ATTRIBUTION_PREFIX} ${indexSentence} ${DATA_SOURCES_VERIFICATION_SENTENCE}`;
 }
 
 export function findingTypeLabel(type: FindingType): string {

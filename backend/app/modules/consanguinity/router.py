@@ -486,6 +486,22 @@ async def assess_vcf(
                 await upload.close()
 
 
+def _current_indexed_at() -> str | None:
+    """Return local reference-index metadata date when available."""
+
+    reference_index_path = os.environ.get(
+        "GENEGUARD_REFERENCE_INDEX",
+        "",
+    ).strip()
+    if not reference_index_path:
+        return None
+    try:
+        info = read_index_info(reference_index_path)
+    except Exception:  # noqa: BLE001 - attribution date is optional
+        return None
+    return info.indexed_at or None
+
+
 @router.get(
     "/annotation-status",
     response_model=AnnotationStatusResponse,
@@ -551,7 +567,10 @@ async def report(
             "assessment response schema.",
         )
     try:
-        html_content = render_report_html(assessment)
+        html_content = render_report_html(
+            assessment,
+            indexed_at=_current_indexed_at(),
+        )
     except Exception:
         logger.exception("Unexpected error while rendering report")
         return _error_response(500, "Report could not be rendered.")

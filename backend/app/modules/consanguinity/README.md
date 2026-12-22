@@ -238,6 +238,24 @@ Invalid/empty JSON, non-object JSON, or schema failures return `422` with a
 fixed safe detail; bodies over 2 MB return `413`. Nothing is stored and the
 body is not logged.
 
+Report text uses the same humanizing helper as the deterministic explanation:
+raw enum tokens are rendered as readable phrases (for example `autosomal
+recessive`, `X-linked dominant`, `tested negative`, `not detected in the
+supplied data`, `only an uncertain variant detected`, `likely pathogenic`, and
+`variant of uncertain significance`), and coordinate-like variant IDs such as
+`13:20189344:g:t` are rendered as `13:20189344 G>T`. Only presentation text
+changes; calculated values, eligibility, reason codes, and structured response
+fields are untouched.
+
+The report footer includes a fixed data-sources attribution paragraph naming
+ClinVar (NCBI) and Orphadata/Orphanet (INSERM, CC BY 4.0) with their URLs shown
+as printed text (not links), followed by a local-index date sentence and a
+reminder to verify classifications against the current database. The date is
+read from reference-index metadata when available; if no index metadata is
+available, the date is omitted. The UI "Method, data quality and limitations"
+panel shows the same attribution as plain text, using the `indexed_at` value
+from `/annotation-status` when present.
+
 ### `POST /explain`
 
 Returns a grounded plain-language explanation for an
@@ -255,7 +273,13 @@ Returns a grounded plain-language explanation for an
 
 - When LLM explanation is disabled (`GENEGUARD_LLM_ENABLED` is not `"1"`) or
   no provider is registered, a deterministic template explanation is returned
-  with `method="template"`.
+  with `method="template"`. The template renders enum tokens and coordinate
+  variant IDs in readable form using the report humanizing helper, preserves
+  the fixed closing sentence, and emits one sentence per unique gene+variant
+  for uncertain variants (annotating `(both parents)` when both parents carry
+  the same uncertain variant) instead of repeating a sentence per parent.
+  Humanized forms are derived from the same response facts and checked by the
+  existing grounding validator without loosening its allowed-term rules.
 - When enabled with a registered provider, provider output is used only if it
   passes grounding validation: numbers, percentages, fractions, gene-like
   tokens, and banned phrases are checked against a fact sheet that excludes

@@ -5,11 +5,15 @@ import os
 import re
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
-from typing import List, Optional, Protocol
+from typing import List, Optional, Protocol, Sequence
 
 from pydantic import BaseModel, Field
 
-from .report_builder import format_probability
+from .report_builder import (
+    format_probability,
+    humanize_text,
+    humanize_token,
+)
 from .schemas import Explanation, OffspringRiskAssessmentResponse
 
 
@@ -121,6 +125,8 @@ class FactFinding(BaseModel):
 
     finding_id: str
 
+    finding_type: Optional[str] = None
+
     gene: Optional[str] = None
 
     condition: Optional[str] = None
@@ -146,6 +152,16 @@ class FactFinding(BaseModel):
     missing_evidence: List[str] = Field(default_factory=list)
 
 
+class FactVariantDisplay(BaseModel):
+    """Display-only uncertain-variant details excluded from prompts."""
+
+    parent: str
+
+    variant_key: str
+
+    variant_display: str
+
+
 class FactSheet(BaseModel):
     """Minimal grounded facts passed to an explanation provider."""
 
@@ -158,6 +174,21 @@ class FactSheet(BaseModel):
     allowed_numbers: set[str] = Field(default_factory=set)
 
     allowed_terms: set[str] = Field(default_factory=set)
+
+    uncertain_variant_displays: dict[str, List[FactVariantDisplay]] = Field(
+        default_factory=dict,
+        exclude=True,
+    )
+
+    display_allowed_terms: set[str] = Field(
+        default_factory=set,
+        exclude=True,
+    )
+
+    display_allowed_numbers: set[str] = Field(
+        default_factory=set,
+        exclude=True,
+    )
 
 
 class ValidationResult(BaseModel):
@@ -241,7 +272,9 @@ def _parse_number(token: str) -> Fraction | None:
 
 def _normalized_allowed_numbers(fact_sheet: FactSheet) -> set[Fraction]:
     normalized: set[Fraction] = set()
-    for entry in fact_sheet.allowed_numbers:
+    for entry in (
+        fact_sheet.allowed_numbers | fact_sheet.display_allowed_numbers
+    ):
         parsed = _parse_number(str(entry))
         if parsed is not None:
             normalized.add(parsed)
@@ -266,6 +299,23 @@ def _collect_fact_texts(findings: list[FactFinding], limitations: list[str]) -> 
     return texts
 
 
+def _add_allowed_term_forms(terms: set[str], value: object | None) -> None:
+    if value is None:
+        return
+    text = str(value).strip()
+    if not text:
+        return
+    for candidate in (text, humanize_text(text), humanize_token(text)):
+        if not candidate:
+            continue
+        terms.add(candidate)
+        terms.add(candidate.upper())
+        for part in re.split(r"[^A-Za-z0-9]+", candidate):
+            if part:
+                terms.add(part)
+                terms.add(part.upper())
+
+
 def _collect_allowed_terms(
     findings: list[FactFinding],
     limitations: list[str],
@@ -278,24 +328,42 @@ def _collect_allowed_terms(
                 terms.add(gene)
                 terms.add(gene.upper())
         for classification in finding.classifications:
-            terms.add(classification)
-            terms.add(classification.upper())
-            for part in re.split(r"[^A-Za-z0-9]+", classification):
-                if part:
-                    terms.add(part)
-                    terms.add(part.upper())
+            _add_allowed_term_forms(terms, classification)
         eligibility = finding.eligibility
-        if eligibility:
-            terms.add(eligibility)
-            terms.add(eligibility.upper())
-            for part in re.split(r"[^A-Za-z0-9]+", eligibility):
-                if part:
-                    terms.add(part)
-                    terms.add(part.upper())
+        _add_allowed_term_forms(terms, eligibility)
+        for field_value in (
+            finding.inheritance,
+            finding.parent1_status,
+            finding.parent2_status,
+        ):
+            _add_allowed_term_forms(terms, field_value)
     for text in _collect_fact_texts(findings, limitations):
-        for token in _iter_gene_like_tokens(str(text)):
-            terms.add(token)
+        for candidate in (str(text), humanize_text(str(text))):
+            for token in _iter_gene_like_tokens(candidate):
+                terms.add(token)
     return terms
+
+
+def _collect_display_allowed_terms(
+    uncertain_variant_displays: dict[str, List[FactVariantDisplay]],
+) -> tuple[set[str], set[str]]:
+    """Allow only readable variants of same-response uncertain display text.
+
+    These terms and numbers are kept out of ``allowed_terms`` and
+    ``allowed_numbers`` so they are never serialized into the provider prompt;
+    they exist solely so the deterministic template using the same response
+    facts passes the unchanged validator.
+    """
+
+    terms: set[str] = set()
+    numbers: set[str] = set()
+    for displays in uncertain_variant_displays.values():
+        for display in displays:
+            _add_allowed_term_forms(terms, display.variant_display)
+            numbers.update(
+                _extract_number_tokens(display.variant_display)
+            )
+    return terms, numbers
 
 
 def build_fact_sheet(
@@ -310,9 +378,39 @@ def build_fact_sheet(
             risks_by_finding_id[risk.finding_id] = risk
 
     fact_findings: list[FactFinding] = []
+    uncertain_variant_displays: dict[str, list[FactVariantDisplay]] = {}
     for finding in findings:
         calculation = finding.calculation
         matched_risk = risks_by_finding_id.get(finding.finding_id)
+        finding_type = _enum_value(finding.finding_type)
+        is_uncertain_variant_finding = (
+            finding_type == "uncertain_variant"
+            or _enum_value(finding.reason_code) == "uncertain_classification"
+        )
+        if is_uncertain_variant_finding:
+            displays: list[FactVariantDisplay] = []
+            for parent, variants in (
+                ("parent1", finding.parent1_variants or []),
+                ("parent2", finding.parent2_variants or []),
+            ):
+                for variant in variants:
+                    raw_variant = (
+                        variant.variant_id
+                        or variant.variant_name
+                        or ""
+                    )
+                    raw_text = str(raw_variant).strip()
+                    if not raw_text:
+                        continue
+                    displays.append(
+                        FactVariantDisplay(
+                            parent=parent,
+                            variant_key=raw_text.casefold(),
+                            variant_display=humanize_text(raw_text),
+                        )
+                    )
+            if displays:
+                uncertain_variant_displays[finding.finding_id] = displays
 
         def _probability(
             calculation_attr: str,
@@ -337,6 +435,7 @@ def build_fact_sheet(
         fact_findings.append(
             FactFinding(
                 finding_id=finding.finding_id,
+                finding_type=finding_type,
                 gene=finding.gene,
                 condition=finding.condition,
                 inheritance=finding.inheritance,
@@ -410,6 +509,10 @@ def build_fact_sheet(
         allowed_numbers.update(_extract_number_tokens(text))
 
     allowed_terms = _collect_allowed_terms(fact_findings, limitations)
+    (
+        display_allowed_terms,
+        display_allowed_numbers,
+    ) = _collect_display_allowed_terms(uncertain_variant_displays)
 
     return FactSheet(
         findings=fact_findings,
@@ -417,6 +520,9 @@ def build_fact_sheet(
         limitations=limitations,
         allowed_numbers=allowed_numbers,
         allowed_terms=allowed_terms,
+        uncertain_variant_displays=uncertain_variant_displays,
+        display_allowed_terms=display_allowed_terms,
+        display_allowed_numbers=display_allowed_numbers,
     )
 
 
@@ -469,7 +575,12 @@ def validate_explanation(
                 f"Unsupported number in explanation: {token}."
             )
 
-    allowed_terms = {term.upper() for term in fact_sheet.allowed_terms}
+    allowed_terms = {
+        term.upper()
+        for term in (
+            fact_sheet.allowed_terms | fact_sheet.display_allowed_terms
+        )
+    }
     seen_terms: set[str] = set()
     for token in _iter_gene_like_tokens(text):
         if token in seen_terms:
@@ -494,7 +605,7 @@ def validate_explanation(
 def _safe_fact_text(value: str | None, fallback: str) -> str:
     if value is None:
         return fallback
-    stripped = str(value).strip()
+    stripped = humanize_text(str(value).strip())
     return stripped or fallback
 
 
@@ -508,7 +619,11 @@ def _with_period(text: str) -> str:
 
 
 def _finding_subject(fact: FactFinding) -> str:
-    parts = [part for part in (fact.gene, fact.condition) if part]
+    parts = [
+        humanize_text(part)
+        for part in (fact.gene, fact.condition)
+        if part
+    ]
     if len(parts) == 2:
         return f"{parts[0]} ({parts[1]})"
     if parts:
@@ -519,12 +634,13 @@ def _finding_subject(fact: FactFinding) -> str:
 def _template_finding_paragraph(fact: FactFinding) -> str:
     subject = _finding_subject(fact)
     eligibility = fact.eligibility
+    eligibility_display = humanize_token(eligibility)
     reason = _with_period(_safe_fact_text(fact.reason, ""))
 
     if eligibility == "eligible":
         sentences: list[str] = []
         inheritance = (
-            f" under {fact.inheritance} inheritance"
+            f" under {humanize_text(fact.inheritance)} inheritance"
             if fact.inheritance
             else ""
         )
@@ -540,7 +656,10 @@ def _template_finding_paragraph(fact: FactFinding) -> str:
         if fact.classifications:
             sentences.append(
                 "Reported classification: "
-                + ", ".join(fact.classifications)
+                + ", ".join(
+                    humanize_token(classification)
+                    for classification in fact.classifications
+                )
                 + "."
             )
         sentences.append(
@@ -553,7 +672,7 @@ def _template_finding_paragraph(fact: FactFinding) -> str:
             sentences.append(f"Recorded reason: {reason}")
         if fact.missing_evidence:
             missing = "; ".join(
-                str(item).strip()
+                humanize_text(str(item).strip())
                 for item in fact.missing_evidence
                 if str(item).strip()
             )
@@ -570,7 +689,46 @@ def _template_finding_paragraph(fact: FactFinding) -> str:
     detail = reason or "no reason was recorded."
     return (
         f"{subject} was not included in calculated results "
-        f"({eligibility}): {detail}"
+        f"({eligibility_display}): {detail}"
+    )
+
+
+def _is_uncertain_variant_fact(fact: FactFinding) -> bool:
+    if fact.finding_type == "uncertain_variant":
+        return True
+    if str(fact.finding_id).startswith("uncertain_variant:"):
+        return True
+    return (
+        fact.eligibility == "excluded"
+        and str(fact.reason).strip().lower().startswith(
+            "variant of uncertain significance"
+        )
+    )
+
+
+def _template_uncertain_paragraph(
+    fact: FactFinding,
+    display_text: str | None = None,
+    parents: Sequence[str] = (),
+) -> str:
+    subject = _finding_subject(fact)
+    eligibility_display = humanize_token(fact.eligibility)
+    reason = _with_period(_safe_fact_text(fact.reason, ""))
+    detail = reason or "no reason was recorded."
+    if not display_text:
+        return (
+            f"{subject} was not included in calculated results "
+            f"({eligibility_display}): {detail}"
+        )
+    parent_note = (
+        " (both parents)"
+        if {"parent1", "parent2"} <= set(parents)
+        else ""
+    )
+    return (
+        f"{subject} variant {display_text}{parent_note} was not "
+        f"included in calculated results ({eligibility_display}): "
+        f"{detail}"
     )
 
 
@@ -582,10 +740,67 @@ def template_explanation(fact_sheet: FactSheet) -> str:
         paragraphs.append(
             "No finding-level facts were reported in this assessment."
         )
+
+    uncertain_groups: dict[tuple[str, str], dict[str, object]] = {}
     for fact in fact_sheet.findings:
-        paragraph = _template_finding_paragraph(fact).strip()
-        if paragraph:
-            paragraphs.append(paragraph)
+        if not _is_uncertain_variant_fact(fact):
+            continue
+        for display in fact_sheet.uncertain_variant_displays.get(
+            fact.finding_id,
+            [],
+        ):
+            gene_key = str(fact.gene or "").strip().casefold()
+            key = (gene_key, display.variant_key)
+            group = uncertain_groups.get(key)
+            if group is None:
+                group = {
+                    "fact": fact,
+                    "display_text": humanize_text(
+                        display.variant_display
+                    ),
+                    "parents": [],
+                }
+                uncertain_groups[key] = group
+            parents = group["parents"]
+            assert isinstance(parents, list)
+            if display.parent not in parents:
+                parents.append(display.parent)
+
+    emitted_uncertain: set[tuple[str, str]] = set()
+    for fact in fact_sheet.findings:
+        if not _is_uncertain_variant_fact(fact):
+            paragraph = _template_finding_paragraph(fact).strip()
+            if paragraph:
+                paragraphs.append(paragraph)
+            continue
+        displays = fact_sheet.uncertain_variant_displays.get(
+            fact.finding_id,
+            [],
+        )
+        if not displays:
+            paragraph = _template_uncertain_paragraph(fact).strip()
+            if paragraph:
+                paragraphs.append(paragraph)
+            continue
+        for display in displays:
+            gene_key = str(fact.gene or "").strip().casefold()
+            key = (gene_key, display.variant_key)
+            if key in emitted_uncertain:
+                continue
+            emitted_uncertain.add(key)
+            group = uncertain_groups[key]
+            grouped_fact = group["fact"]
+            assert isinstance(grouped_fact, FactFinding)
+            parents = group["parents"]
+            assert isinstance(parents, list)
+            display_text = str(group["display_text"])
+            paragraph = _template_uncertain_paragraph(
+                grouped_fact,
+                display_text,
+                parents,
+            ).strip()
+            if paragraph:
+                paragraphs.append(paragraph)
     paragraphs.append(CLOSING_SENTENCE)
     return "\n\n".join(paragraphs)
 

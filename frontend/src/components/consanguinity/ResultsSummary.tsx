@@ -12,6 +12,7 @@ import type {
 } from '../../types/consanguinity';
 import {
   PARENT_LABELS,
+  formatBackendText,
   formatCount,
   getCalculatedFindings,
   getNeedsInfoFindings,
@@ -409,7 +410,7 @@ export default function ResultsSummary({
               : 'Plain-language summary'}
           </p>
           <p className="mt-1 whitespace-pre-wrap break-words">
-            {explanation.text}
+            {formatBackendText(explanation.text)}
           </p>
           {explanation.problems && explanation.problems.length > 0 && (
             <div className="mt-2">

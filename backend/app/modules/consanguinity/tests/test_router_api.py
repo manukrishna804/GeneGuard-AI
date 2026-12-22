@@ -2279,6 +2279,67 @@ def test_router_report_returns_html_with_security_headers_and_download(
     assert "content-disposition" not in no_download.headers
 
 
+def test_router_report_attribution_uses_index_metadata_date(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    index = build_synthetic_index(
+        tmp_path,
+        [clinvar_row()],
+        gene_disorders=[
+            {
+                "orpha_code": "558",
+                "associations": [
+                    {
+                        "type": (
+                            "Disease-causing germline mutation(s) in"
+                        ),
+                        "symbols": ["CFTR"],
+                    }
+                ],
+            }
+        ],
+        inheritance_disorders=[
+            {
+                "orpha_code": "558",
+                "inheritance": ["Autosomal recessive"],
+            }
+        ],
+        index_name="report_attribution_index.sqlite",
+    )
+    monkeypatch.setenv(
+        "GENEGUARD_REFERENCE_INDEX",
+        str(index.index_path),
+    )
+    response = api_client.post(
+        "/consanguinity/report",
+        json={"status": "completed"},
+    )
+    assert response.status_code == 200
+    expected_date = index.info.indexed_at[:10]
+    assert (
+        f"Data are taken from a local index built on {expected_date}."
+        in response.text
+    )
+    assert "https://" not in response.text.lower()
+    assert "https&#58;//www.ncbi.nlm.nih.gov/clinvar/" in response.text
+    assert "https&#58;//www.orphadata.com" in response.text
+
+    missing_index = tmp_path / "missing_report_attribution.sqlite"
+    monkeypatch.setenv(
+        "GENEGUARD_REFERENCE_INDEX",
+        str(missing_index),
+    )
+    missing = api_client.post(
+        "/consanguinity/report",
+        json={"status": "completed"},
+    )
+    assert missing.status_code == 200
+    assert "Data are taken from a local index." in missing.text
+    assert f"built on {expected_date}" not in missing.text
+
+
 def test_router_report_rejects_invalid_json_and_schema_safely(
     api_client: TestClient,
     caplog: pytest.LogCaptureFixture,
