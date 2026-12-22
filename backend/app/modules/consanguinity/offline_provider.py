@@ -29,6 +29,11 @@ _ORPHANET_ID_PATTERN = re.compile(
 
 _DROPPED_PHENOTYPES = {"not provided", "not specified"}
 
+_GENERIC_CONDITION_PATTERN = re.compile(
+    r"[A-Za-z0-9-]+-related\s+(?:disorder|disease|condition|syndrome)",
+    re.IGNORECASE,
+)
+
 _REQUIRED_TABLES = {
     "metadata",
     "variants",
@@ -148,6 +153,88 @@ def _unique_names(values: List[str]) -> List[str]:
         seen.add(key)
         result.append(value)
     return result
+
+
+def _extract_orpha_ids(value: Optional[str]) -> List[str]:
+    orpha_ids: List[str] = []
+    for match in _ORPHANET_ID_PATTERN.finditer(str(value or "")):
+        orpha_id = match.group(1)
+        if orpha_id not in orpha_ids:
+            orpha_ids.append(orpha_id)
+    return orpha_ids
+
+
+def _is_generic_condition(condition: Optional[str]) -> bool:
+    if condition is None:
+        return True
+    return bool(
+        _GENERIC_CONDITION_PATTERN.fullmatch(condition.strip())
+    )
+
+
+def _paired_phenotypes(
+    phenotype_list: Optional[str],
+    phenotype_ids: Optional[str],
+) -> Tuple[bool, List[Tuple[str, List[str]]], bool]:
+    phenotype_entries = str(phenotype_list or "").split("|")
+    id_entries = str(phenotype_ids or "").split("|")
+    aligned = len(phenotype_entries) == len(id_entries)
+    unpaired_record = False
+
+    records: List[Tuple[str, List[str]]] = []
+    index_by_key: Dict[str, int] = {}
+
+    def add_record(name: str, ids: List[str]) -> None:
+        key = name.casefold()
+        if key in index_by_key:
+            existing_ids = records[index_by_key[key]][1]
+            for orpha_id in ids:
+                if orpha_id not in existing_ids:
+                    existing_ids.append(orpha_id)
+            return
+        index_by_key[key] = len(records)
+        records.append((name, list(ids)))
+
+    for position, raw_phenotype in enumerate(phenotype_entries):
+        phenotype_parts = [
+            part.strip()
+            for part in str(raw_phenotype).split(";")
+        ]
+        if aligned:
+            id_parts = [
+                part.strip()
+                for part in str(id_entries[position]).split(";")
+            ]
+            entry_aligned = len(phenotype_parts) == len(id_parts)
+            if not entry_aligned:
+                unpaired_record = True
+            for part_index, phenotype in enumerate(phenotype_parts):
+                if not phenotype:
+                    continue
+                if phenotype.casefold() in _DROPPED_PHENOTYPES:
+                    continue
+                entry_ids = (
+                    _extract_orpha_ids(id_parts[part_index])
+                    if entry_aligned
+                    else []
+                )
+                add_record(phenotype, entry_ids)
+        else:
+            for phenotype in phenotype_parts:
+                if not phenotype:
+                    continue
+                if phenotype.casefold() in _DROPPED_PHENOTYPES:
+                    continue
+                add_record(phenotype, [])
+
+    if not aligned:
+        if len(records) == 1:
+            entry_ids = _extract_orpha_ids(phenotype_ids)
+            if entry_ids:
+                return True, [(records[0][0], entry_ids)], False
+        return False, records, False
+
+    return True, records, unpaired_record
 
 
 def _variation_id_sort_key(value: Optional[str]) -> Tuple[int, Any]:
@@ -483,106 +570,168 @@ class OfflineAnnotationProvider(AnnotationProvider):
                 "ClinVar GeneSymbol is empty; gene left unassigned"
             )
 
-        phenotypes: List[str] = []
-        phenotype_keys: set[str] = set()
-        for raw_phenotype in str(row["phenotype_list"] or "").split("|"):
-            phenotype = raw_phenotype.strip()
-            if not phenotype:
-                continue
-            key = phenotype.casefold()
-            if key in _DROPPED_PHENOTYPES:
-                continue
-            if key in phenotype_keys:
-                continue
-            phenotype_keys.add(key)
-            phenotypes.append(phenotype)
-        if len(phenotypes) == 1:
-            update["condition"] = phenotypes[0]
-        elif len(phenotypes) > 1:
-            update["condition"] = phenotypes[0]
-            add_evidence(
-                "other ClinVar conditions: "
-                + ", ".join(phenotypes[1:])
-            )
-
-        orpha_ids: List[str] = []
-        for match in _ORPHANET_ID_PATTERN.finditer(
-            str(row["phenotype_ids"] or "")
-        ):
-            orpha_id = match.group(1)
-            if orpha_id not in orpha_ids:
-                orpha_ids.append(orpha_id)
-        ids_text = ", ".join(orpha_ids)
-
-        inheritance_from_ids = _unique_names(
-            self._inheritance_by_ids(orpha_ids)
+        aligned, phenotype_records, unpaired_record = _paired_phenotypes(
+            row["phenotype_list"],
+            row["phenotype_ids"],
         )
-        inheritance_value: Optional[str] = None
+        all_orpha_ids: List[str] = []
+        for _name, orpha_ids in phenotype_records:
+            for orpha_id in orpha_ids:
+                if orpha_id not in all_orpha_ids:
+                    all_orpha_ids.append(orpha_id)
+        ids_text = ", ".join(all_orpha_ids)
 
-        if inheritance_from_ids:
-            if len(inheritance_from_ids) == 1:
-                inheritance_value = inheritance_from_ids[0]
-                add_evidence(
-                    f"Orphadata inheritance via Orphanet ID {ids_text}"
-                )
-            else:
-                add_evidence(
-                    "Orphadata inheritance via Orphanet ID "
-                    f"{ids_text}: ambiguous inheritance values: "
-                    + ", ".join(
-                        sorted(
-                            inheritance_from_ids,
-                            key=str.casefold,
-                        )
-                    )
-                )
-        elif resolved_gene_for_lookup:
-            inheritance_from_gene = _unique_names(
-                self._inheritance_by_gene(
-                    resolved_gene_for_lookup
-                )
+        inheritance_value: Optional[str] = None
+        inheritance_evidence: List[str] = []
+        chosen_condition: Optional[str] = None
+        other_conditions: List[str] = []
+
+        if not aligned:
+            if phenotype_records:
+                chosen_condition = phenotype_records[0][0]
+                other_conditions = [
+                    name for name, _ids in phenotype_records[1:]
+                ]
+            inheritance_evidence.append(
+                "PhenotypeList and PhenotypeIDS could not be paired; "
+                "inheritance not assigned"
             )
-            if inheritance_from_gene:
-                if len(inheritance_from_gene) == 1:
-                    inheritance_value = inheritance_from_gene[0]
-                    add_evidence(
-                        "Orphadata inheritance via gene-level "
-                        "(all linked disorders agree)"
+        else:
+            if unpaired_record:
+                inheritance_evidence.append(
+                    "condition/id lists could not be paired for one "
+                    "ClinVar record"
+                )
+
+            candidates: List[Tuple[str, List[str], List[str]]] = []
+            for name, orpha_ids in phenotype_records:
+                if not orpha_ids:
+                    continue
+                inheritance_values = _unique_names(
+                    self._inheritance_by_ids(orpha_ids)
+                )
+                if inheritance_values:
+                    candidates.append(
+                        (name, orpha_ids, inheritance_values)
+                    )
+
+            if candidates:
+                chosen_condition = candidates[0][0]
+                chosen_index = next(
+                    index
+                    for index, (name, _ids) in enumerate(
+                        phenotype_records
+                    )
+                    if name == chosen_condition
+                )
+                other_conditions = [
+                    name
+                    for index, (name, _ids) in enumerate(
+                        phenotype_records
+                    )
+                    if index != chosen_index
+                ]
+                candidates_all_single = all(
+                    len(inheritance_values) == 1
+                    for _name, _ids, inheritance_values in candidates
+                )
+                candidate_values = {
+                    inheritance_values[0]
+                    for _name, _ids, inheritance_values in candidates
+                    if len(inheritance_values) == 1
+                }
+                if candidates_all_single and len(candidate_values) == 1:
+                    inheritance_value = candidates[0][2][0]
+                    inheritance_evidence.append(
+                        "Orphadata inheritance via Orphanet ID "
+                        f"{', '.join(candidates[0][1])} for condition "
+                        f"'{chosen_condition}'"
                     )
                 else:
-                    add_evidence(
-                        "Orphadata inheritance via gene-level: "
-                        "ambiguous inheritance values: "
+                    ambiguity_details = "; ".join(
+                        f"{name}: "
                         + ", ".join(
                             sorted(
-                                inheritance_from_gene,
+                                inheritance_values,
                                 key=str.casefold,
                             )
                         )
+                        for name, _ids, inheritance_values in candidates
+                    )
+                    inheritance_evidence.append(
+                        "ambiguous inheritance values across conditions: "
+                        + ambiguity_details
                     )
             else:
-                if orpha_ids:
-                    add_evidence(
-                        "Orphadata inheritance: no Orphadata entry for "
-                        f"Orphanet ID {ids_text} or gene "
-                        f"{resolved_gene_for_lookup}"
+                if phenotype_records:
+                    chosen_condition = phenotype_records[0][0]
+                    other_conditions = [
+                        name for name, _ids in phenotype_records[1:]
+                    ]
+
+                if not _is_generic_condition(chosen_condition):
+                    inheritance_evidence.append(
+                        "No Orphadata inheritance found for condition "
+                        f"'{chosen_condition}'; gene-level inference not "
+                        "applied to a named condition."
                     )
+                elif resolved_gene_for_lookup:
+                    inheritance_from_gene = _unique_names(
+                        self._inheritance_by_gene(
+                            resolved_gene_for_lookup
+                        )
+                    )
+                    if inheritance_from_gene:
+                        if len(inheritance_from_gene) == 1:
+                            inheritance_value = inheritance_from_gene[0]
+                            inheritance_evidence.append(
+                                "Orphadata inheritance via gene-level "
+                                "(all linked disorders agree)"
+                            )
+                        else:
+                            inheritance_evidence.append(
+                                "Orphadata inheritance via gene-level: "
+                                "ambiguous inheritance values: "
+                                + ", ".join(
+                                    sorted(
+                                        inheritance_from_gene,
+                                        key=str.casefold,
+                                    )
+                                )
+                            )
+                    else:
+                        if all_orpha_ids:
+                            inheritance_evidence.append(
+                                "Orphadata inheritance: no Orphadata entry "
+                                f"for Orphanet ID {ids_text} or gene "
+                                f"{resolved_gene_for_lookup}"
+                            )
+                        else:
+                            inheritance_evidence.append(
+                                "Orphadata inheritance: no Orphadata entry "
+                                f"for gene {resolved_gene_for_lookup}"
+                            )
                 else:
-                    add_evidence(
-                        "Orphadata inheritance: no Orphadata entry for "
-                        f"gene {resolved_gene_for_lookup}"
-                    )
-        else:
-            if orpha_ids:
-                add_evidence(
-                    "Orphadata inheritance: no Orphadata entry for "
-                    f"Orphanet ID {ids_text}"
-                )
-            else:
-                add_evidence(
-                    "Orphadata inheritance: no Orphadata entry "
-                    "(no resolved gene symbol)"
-                )
+                    if all_orpha_ids:
+                        inheritance_evidence.append(
+                            "Orphadata inheritance: no Orphadata entry for "
+                            f"Orphanet ID {ids_text}"
+                        )
+                    else:
+                        inheritance_evidence.append(
+                            "Orphadata inheritance: no Orphadata entry "
+                            "(no resolved gene symbol)"
+                        )
+
+        if chosen_condition is not None:
+            update["condition"] = chosen_condition
+        if other_conditions:
+            add_evidence(
+                "other ClinVar conditions: "
+                + ", ".join(other_conditions)
+            )
+        for item in inheritance_evidence:
+            add_evidence(item)
 
         update["classification"] = classification
         update["evidence_sources"] = evidence

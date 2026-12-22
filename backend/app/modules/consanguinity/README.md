@@ -337,7 +337,12 @@ export GENEGUARD_REFERENCE_INDEX=/data/geneguard/reference_index.sqlite3
 ```
 
 The build writes to a temporary file and atomically replaces the output only
-on success; without `--force`, an existing output file raises an error.
+on success; without `--force`, an existing output file raises an error. By
+default the build also fails with a clear error when `clinvar_rows_indexed`,
+`orphanet_gene_associations_indexed`, or `orphanet_inheritance_rows` is zero,
+because that usually means an input layout did not match. The temporary index
+is removed and the output is not replaced. Use `--no-strict` on the CLI (or
+`strict=False` in Python) only when an empty input is intentional.
 
 ### Required ClinVar input assumptions
 
@@ -361,21 +366,83 @@ extension.
 ### Required Orphadata input assumptions
 
 The Orphadata inputs are XML files. Parsing matches local element names (XML
-namespaces are tolerated). The expected elements are assumptions embedded in
-`reference_index.py`:
+namespaces are tolerated). Both the real Orphadata layouts and the
+synthetic/legacy layouts used by the module tests are supported:
 
-- **Disorder-gene associations:** `JDBOR/DisorderList/Disorder`,
-  `Disorder/OrphaCode`, `Disorder/Name`,
-  `DisorderGeneAssociationList/DisorderGeneAssociation`,
-  `DisorderGeneAssociationType/Name`, and `Gene/Symbol`. Only associations
-  whose type text contains `disease-causing germline mutation`
-  (case-insensitive) are indexed; other associations are counted as ignored.
-- **Disorder inheritance:** `JDBOR/DisorderList/Disorder`,
-  `Disorder/OrphaCode`, `TypeOfInheritanceList/TypeOfInheritance`, and
-  `TypeOfInheritance/Name`.
+- **Disorder-gene associations (product6):** the real layout has root
+  `NJDBOR` and uses `DisorderList/Disorder`, direct `Disorder/Name` and
+  `Disorder/OrphaCode` (the code may appear after the association list),
+  `DisorderGeneAssociationList/DisorderGeneAssociation`, a direct `Type`
+  child with `class="DisorderGeneAssociationType"`, and `Gene/Smb` for the
+  gene symbol. The synthetic/legacy layout uses root `JDBOR`, a direct
+  `DisorderGeneAssociationType` child, and `Gene/Symbol`. Only local
+  element names are matched, so either root is accepted.
+  - The association type is read from the direct `Name` child of the type
+    element, falling back to the type element's own text.
+  - The gene symbol is read from direct `Gene/Smb` first, then direct
+    `Gene/Symbol`; surrounding whitespace is stripped and empty values are
+    ignored. A gene's `OrphaNumber` is never used as a symbol or as the
+    disorder code.
+  - Only associations whose type text contains
+    `disease-causing germline mutation` (case-insensitive) are indexed;
+    other associations are counted as ignored. The additive
+    `orphanet_gene_association_types` metadata key counts associations per
+    distinct association type text, including ignored types.
+- **Disorder inheritance (product9):** the real layout has root `NJDBOR`
+  and uses `DisorderTypeOfInheritanceAssociationList/`
+  `DisorderTypeOfInheritanceAssociation/TypeOfInheritance/Name`; the
+  synthetic/legacy layout uses root `JDBOR` and
+  `TypeOfInheritanceList/TypeOfInheritance/Name`. The direct
+  `Disorder/OrphaCode` may appear after the association list.
 
-If the source files use different element layouts, update the documented
+If the source files use a different element layout, update the documented
 assumption constants or preprocess the files before building the index.
+
+### ClinVar phenotype and inheritance pairing
+
+ClinVar `PhenotypeList` and `PhenotypeIDS` are parsed at two levels. Both are
+split first on `|` (one ClinVar record) and then each entry on `;` (one
+condition inside the record), with comma-separated IDs inside a condition.
+Providers pair conditions with ID entries at the `;` level; if the `;` counts
+do not match for an entry, that entry is treated as unpaired (none of its
+conditions receives IDs) and the evidence records `condition/id lists could not
+be paired for one ClinVar record`. Placeholder conditions (`Not provided`,
+`Not specified`) are dropped together with their aligned ID entry. Identical
+conditions across entries are de-duplicated case-insensitively while their
+Orphanet IDs are merged. The reported condition is always a single condition
+string and never contains `;` or `|`.
+
+Inheritance is selected per single condition rather than by unioning all
+Orphanet IDs on the record. Conditions with at least one Orphanet ID that has
+Orphadata inheritance are candidates; the first candidate becomes the reported
+condition, and its Orphanet IDs appear in the inheritance evidence. If all
+candidates resolve to the same single inheritance value, that value is
+assigned. If candidate values conflict, or a candidate itself has multiple
+inheritance values, inheritance is left unassigned and the evidence names the
+ambiguous values across conditions.
+
+When no condition has a usable Orphanet link (an Orphanet ID with Orphadata
+inheritance rows), gene-level inheritance is used only when the selected
+condition is generic: either no condition remains after dropping placeholders,
+or the condition matches a `<SYMBOL>-related (disorder|disease|condition|
+syndrome)` label (case-insensitive). Gene-level fallback still requires all
+Orphadata disorders linked to the resolved gene to agree. A named, specific
+condition with no usable Orphanet link does not receive gene-level inheritance;
+its inheritance stays unassigned and the evidence states `No Orphadata
+inheritance found for condition '<name>'; gene-level inference not applied to a
+named condition.`
+
+When the top-level `PhenotypeList` and `PhenotypeIDS` `|` lists cannot be
+paired and more than one phenotype remains (or a single remaining phenotype has
+no Orphanet ID), inheritance is not assigned and no union or gene-level
+fallback is used. The single exception is an unaligned record with exactly one
+remaining phenotype and available Orphanet IDs, which is handled as if aligned.
+
+When a finding carries actual `Orphadata inheritance via gene-level` evidence,
+`finding_builder.py` adds a caveat explaining that the inheritance model was
+inferred at gene level for all linked Orphadata disorders rather than from the
+variant's specific condition. The negative named-condition message above does
+not trigger that caveat.
 
 ## Carrier-frequency CSV format
 

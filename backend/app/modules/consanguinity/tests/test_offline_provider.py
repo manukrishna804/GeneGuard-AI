@@ -80,6 +80,7 @@ def _build(
         gene_disorders=gene_disorders,
         inheritance_disorders=inheritance_disorders,
         index_name=index_name,
+        strict=bool(gene_disorders) and bool(inheritance_disorders),
     )
 
 
@@ -156,7 +157,8 @@ def test_offline_provider_exact_match_evidence_and_input_not_mutated(
         "ClinVar VariationID 4242",
         "ClinVar review status: practice guideline (4 star)",
         "ClinVar last evaluated 2024-05-06",
-        "Orphadata inheritance via Orphanet ID 558",
+        "Orphadata inheritance via Orphanet ID 558 for condition "
+        "'Synthetic condition'",
     ]
 
 
@@ -757,30 +759,36 @@ def test_offline_provider_inheritance_routes_agreement_ambiguity_and_missing(
         ),
         _row(
             pos=1520,
+            PhenotypeList="CFTR-related disorder",
             PhenotypeIDS="",
         ),
         _row(
             pos=1530,
+            PhenotypeList="GENE-AGREE-related disease",
             PhenotypeIDS="",
             GeneSymbol="CFTR",
         ),
         _row(
             pos=1540,
+            PhenotypeList="GENE-AGREE-related syndrome",
             PhenotypeIDS="Orphanet:652",
             GeneSymbol="CFTR",
         ),
         _row(
             pos=1550,
+            PhenotypeList="NOLINKEDGENE-related condition",
             PhenotypeIDS="",
             GeneSymbol="CFTR",
         ),
         _row(
             pos=1560,
+            PhenotypeList="NOLINKEDGENE-related disorder",
             PhenotypeIDS="Orphanet:888",
             GeneSymbol="CFTR",
         ),
         _row(
             pos=1570,
+            PhenotypeList="GENERAW-related disorder",
             PhenotypeIDS="",
             GeneSymbol="CFTR",
         ),
@@ -937,7 +945,8 @@ def test_offline_provider_inheritance_routes_agreement_ambiguity_and_missing(
 
     assert via_single_id.inheritance == "Autosomal recessive"
     assert (
-        "Orphadata inheritance via Orphanet ID 558"
+        "Orphadata inheritance via Orphanet ID 558 for condition "
+        "'Synthetic condition'"
         in via_single_id.evidence_sources
     )
     assert not any(
@@ -947,7 +956,8 @@ def test_offline_provider_inheritance_routes_agreement_ambiguity_and_missing(
 
     assert via_multiple_ids.inheritance == "Autosomal recessive"
     assert (
-        "Orphadata inheritance via Orphanet ID 558, 559"
+        "Orphadata inheritance via Orphanet ID 558, 559 for condition "
+        "'Synthetic condition'"
         in via_multiple_ids.evidence_sources
     )
 
@@ -997,6 +1007,1055 @@ def test_offline_provider_inheritance_routes_agreement_ambiguity_and_missing(
         "Orphadata inheritance via gene-level "
         "(all linked disorders agree)"
         in raw_orphadata_name.evidence_sources
+    )
+
+
+def test_offline_provider_real_structure_gene_level_inheritance_fallback(
+    tmp_path: Path,
+) -> None:
+    rows = [
+        _row(
+            pos=1700,
+            PhenotypeList="AGREE-related disorder",
+            PhenotypeIDS="",
+            GeneSymbol="AGREE",
+        ),
+        _row(
+            pos=1710,
+            PhenotypeList="CONFLICT-related disorder",
+            PhenotypeIDS="",
+            GeneSymbol="CONFLICT",
+        ),
+    ]
+    disease_causing = "Disease-causing germline mutation(s) in"
+    index = build_synthetic_index(
+        tmp_path,
+        rows,
+        gene_disorders=[
+            {
+                "orpha_code": "501",
+                "associations": [
+                    {
+                        "type": disease_causing,
+                        "symbols": ["AGREE"],
+                    }
+                ],
+            },
+            {
+                "orpha_code": "502",
+                "associations": [
+                    {
+                        "type": disease_causing,
+                        "symbols": ["AGREE"],
+                    }
+                ],
+            },
+            {
+                "orpha_code": "601",
+                "associations": [
+                    {
+                        "type": disease_causing,
+                        "symbols": ["CONFLICT"],
+                    }
+                ],
+            },
+            {
+                "orpha_code": "602",
+                "associations": [
+                    {
+                        "type": disease_causing,
+                        "symbols": ["CONFLICT"],
+                    }
+                ],
+            },
+        ],
+        inheritance_disorders=[
+            {
+                "orpha_code": "501",
+                "inheritance": ["Autosomal recessive"],
+            },
+            {
+                "orpha_code": "502",
+                "inheritance": ["Autosomal recessive"],
+            },
+            {
+                "orpha_code": "601",
+                "inheritance": ["Autosomal recessive"],
+            },
+            {
+                "orpha_code": "602",
+                "inheritance": ["Autosomal dominant"],
+            },
+        ],
+        real_structure=True,
+        index_name="real_structure_provider.sqlite",
+    )
+
+    with OfflineAnnotationProvider(
+        index.index_path,
+        "GRCh38",
+    ) as provider:
+        agreeing = provider.annotate(
+            _variant(gene="AGREE", position=1700)
+        )
+        conflicting = provider.annotate(
+            _variant(gene="CONFLICT", position=1710)
+        )
+
+    assert agreeing is not None
+    assert conflicting is not None
+    assert agreeing.inheritance == "Autosomal recessive"
+    assert (
+        "Orphadata inheritance via gene-level "
+        "(all linked disorders agree)" in agreeing.evidence_sources
+    )
+    assert conflicting.inheritance is None
+    assert any(
+        "Orphadata inheritance via gene-level: ambiguous inheritance "
+        "values:" in source
+        and "Autosomal dominant" in source
+        and "Autosomal recessive" in source
+        for source in conflicting.evidence_sources
+    )
+
+
+def test_offline_provider_pairs_conditions_with_own_orpha_ids(
+    tmp_path: Path,
+) -> None:
+    disease_causing = "Disease-causing germline mutation(s) in"
+    rows = [
+        _row(
+            pos=1800,
+            GeneSymbol="HPS3",
+            PhenotypeList=(
+                "Hepatocellular carcinoma|"
+                "Hermansky-Pudlak syndrome 3"
+            ),
+            PhenotypeIDS=(
+                "MedGen:C0,OMIM:114550|"
+                "MedGen:C1,OMIM:614072,Orphanet:9002"
+            ),
+        ),
+        _row(
+            pos=1810,
+            GeneSymbol="HPS3",
+            PhenotypeList="Synthetic single phenotype",
+            PhenotypeIDS="Orphanet:9002",
+        ),
+    ]
+    index = _build(
+        tmp_path,
+        rows,
+        gene_disorders=[
+            {
+                "orpha_code": "9002",
+                "associations": [
+                    {
+                        "type": disease_causing,
+                        "symbols": ["HPS3"],
+                    }
+                ],
+            }
+        ],
+        inheritance_disorders=[
+            {
+                "orpha_code": "9002",
+                "inheritance": ["Autosomal recessive"],
+            }
+        ],
+        index_name="paired_conditions.sqlite",
+    )
+
+    with OfflineAnnotationProvider(
+        index.index_path,
+        "GRCh38",
+    ) as provider:
+        paired = provider.annotate(
+            _variant(gene="HPS3", position=1800)
+        )
+        single = provider.annotate(
+            _variant(gene="HPS3", position=1810)
+        )
+
+    assert paired is not None
+    assert single is not None
+    assert paired.condition == "Hermansky-Pudlak syndrome 3"
+    assert paired.inheritance == "Autosomal recessive"
+    assert (
+        "Orphadata inheritance via Orphanet ID 9002 for condition "
+        "'Hermansky-Pudlak syndrome 3'"
+        in paired.evidence_sources
+    )
+    assert (
+        "other ClinVar conditions: Hepatocellular carcinoma"
+        in paired.evidence_sources
+    )
+    assert not any(
+        "gene-level" in source
+        for source in paired.evidence_sources
+    )
+
+    assert single.condition == "Synthetic single phenotype"
+    assert single.inheritance == "Autosomal recessive"
+    assert (
+        "Orphadata inheritance via Orphanet ID 9002 for condition "
+        "'Synthetic single phenotype'"
+        in single.evidence_sources
+    )
+    assert not any(
+        "other ClinVar conditions" in source
+        for source in single.evidence_sources
+    )
+
+
+def test_offline_provider_aligned_conditions_agree_conflict_and_fallback(
+    tmp_path: Path,
+) -> None:
+    disease_causing = "Disease-causing germline mutation(s) in"
+    rows = [
+        _row(
+            pos=1820,
+            GeneSymbol="GENEC",
+            PhenotypeList="Condition C1|Condition C2",
+            PhenotypeIDS="Orphanet:9101,MedGen:C1|Orphanet:9102",
+        ),
+        _row(
+            pos=1830,
+            GeneSymbol="GENED",
+            PhenotypeList="Condition D1|Condition D2",
+            PhenotypeIDS="Orphanet:9201|Orphanet:9202",
+        ),
+        _row(
+            pos=1835,
+            GeneSymbol="GENEM",
+            PhenotypeList="Condition M1|Condition M2",
+            PhenotypeIDS="Orphanet:9301|Orphanet:9302",
+        ),
+        _row(
+            pos=1840,
+            GeneSymbol="GENEE",
+            PhenotypeList="GENEE-related disorder",
+            PhenotypeIDS="MedGen:C5",
+        ),
+    ]
+    index = _build(
+        tmp_path,
+        rows,
+        gene_disorders=[
+            {
+                "orpha_code": "9101",
+                "associations": [
+                    {
+                        "type": disease_causing,
+                        "symbols": ["GENEC"],
+                    }
+                ],
+            },
+            {
+                "orpha_code": "9201",
+                "associations": [
+                    {
+                        "type": disease_causing,
+                        "symbols": ["GENED"],
+                    }
+                ],
+            },
+            {
+                "orpha_code": "9401",
+                "associations": [
+                    {
+                        "type": disease_causing,
+                        "symbols": ["GENEE"],
+                    }
+                ],
+            },
+        ],
+        inheritance_disorders=[
+            {
+                "orpha_code": "9101",
+                "inheritance": ["Autosomal recessive"],
+            },
+            {
+                "orpha_code": "9102",
+                "inheritance": ["Autosomal recessive"],
+            },
+            {
+                "orpha_code": "9201",
+                "inheritance": ["Autosomal recessive"],
+            },
+            {
+                "orpha_code": "9202",
+                "inheritance": ["Autosomal dominant"],
+            },
+            {
+                "orpha_code": "9301",
+                "inheritance": [
+                    "Autosomal dominant",
+                    "Autosomal recessive",
+                ],
+            },
+            {
+                "orpha_code": "9302",
+                "inheritance": ["Autosomal recessive"],
+            },
+            {
+                "orpha_code": "9401",
+                "inheritance": ["Autosomal recessive"],
+            },
+        ],
+        index_name="aligned_conditions.sqlite",
+    )
+
+    with OfflineAnnotationProvider(
+        index.index_path,
+        "GRCh38",
+    ) as provider:
+        agreeing = provider.annotate(
+            _variant(gene="GENEC", position=1820)
+        )
+        conflicting = provider.annotate(
+            _variant(gene="GENED", position=1830)
+        )
+        multiple_values = provider.annotate(
+            _variant(gene="GENEM", position=1835)
+        )
+        fallback = provider.annotate(
+            _variant(gene="GENEE", position=1840)
+        )
+
+    assert agreeing is not None
+    assert conflicting is not None
+    assert multiple_values is not None
+    assert fallback is not None
+
+    assert agreeing.condition == "Condition C1"
+    assert agreeing.inheritance == "Autosomal recessive"
+    assert (
+        "Orphadata inheritance via Orphanet ID 9101 for condition "
+        "'Condition C1'"
+        in agreeing.evidence_sources
+    )
+    assert (
+        "other ClinVar conditions: Condition C2"
+        in agreeing.evidence_sources
+    )
+
+    assert conflicting.condition == "Condition D1"
+    assert conflicting.inheritance is None
+    assert (
+        "ambiguous inheritance values across conditions: "
+        "Condition D1: Autosomal recessive; "
+        "Condition D2: Autosomal dominant"
+        in conflicting.evidence_sources
+    )
+    assert not any(
+        "gene-level" in source
+        for source in conflicting.evidence_sources
+    )
+
+    assert multiple_values.condition == "Condition M1"
+    assert multiple_values.inheritance is None
+    assert (
+        "ambiguous inheritance values across conditions: "
+        "Condition M1: Autosomal dominant, Autosomal recessive; "
+        "Condition M2: Autosomal recessive"
+        in multiple_values.evidence_sources
+    )
+
+    assert fallback.condition == "GENEE-related disorder"
+    assert fallback.inheritance == "Autosomal recessive"
+    assert (
+        "Orphadata inheritance via gene-level "
+        "(all linked disorders agree)"
+        in fallback.evidence_sources
+    )
+
+
+def test_offline_provider_unaligned_multiple_conditions_skip_inheritance(
+    tmp_path: Path,
+) -> None:
+    disease_causing = "Disease-causing germline mutation(s) in"
+    rows = [
+        _row(
+            pos=1850,
+            GeneSymbol="GENEF",
+            PhenotypeList="Condition F1|Condition F2",
+            PhenotypeIDS="Orphanet:9501,Orphanet:9502",
+        )
+    ]
+    index = _build(
+        tmp_path,
+        rows,
+        gene_disorders=[
+            {
+                "orpha_code": "9501",
+                "associations": [
+                    {
+                        "type": disease_causing,
+                        "symbols": ["GENEF"],
+                    }
+                ],
+            }
+        ],
+        inheritance_disorders=[
+            {
+                "orpha_code": "9501",
+                "inheritance": ["Autosomal recessive"],
+            },
+            {
+                "orpha_code": "9502",
+                "inheritance": ["Autosomal recessive"],
+            },
+        ],
+        index_name="unaligned_conditions.sqlite",
+    )
+
+    with OfflineAnnotationProvider(
+        index.index_path,
+        "GRCh38",
+    ) as provider:
+        result = provider.annotate(
+            _variant(gene="GENEF", position=1850)
+        )
+
+    assert result is not None
+    assert result.condition == "Condition F1"
+    assert result.inheritance is None
+    assert (
+        "PhenotypeList and PhenotypeIDS could not be paired; "
+        "inheritance not assigned"
+        in result.evidence_sources
+    )
+    assert (
+        "other ClinVar conditions: Condition F2"
+        in result.evidence_sources
+    )
+    assert not any(
+        "Orphadata inheritance" in source
+        for source in result.evidence_sources
+    )
+
+
+def test_offline_provider_unaligned_single_condition_uses_ids_when_available(
+    tmp_path: Path,
+) -> None:
+    rows = [
+        _row(
+            pos=1855,
+            GeneSymbol="GENEF2",
+            PhenotypeList="Condition F3|Not specified",
+            PhenotypeIDS="Orphanet:9503|Orphanet:9504|MedGen:C8",
+        )
+    ]
+    index = _build(
+        tmp_path,
+        rows,
+        inheritance_disorders=[
+            {
+                "orpha_code": "9503",
+                "inheritance": ["Autosomal recessive"],
+            },
+            {
+                "orpha_code": "9504",
+                "inheritance": ["Autosomal recessive"],
+            },
+        ],
+        index_name="unaligned_single_condition.sqlite",
+    )
+
+    with OfflineAnnotationProvider(
+        index.index_path,
+        "GRCh38",
+    ) as provider:
+        result = provider.annotate(
+            _variant(gene="GENEF2", position=1855)
+        )
+
+    assert result is not None
+    assert result.condition == "Condition F3"
+    assert result.inheritance == "Autosomal recessive"
+    assert (
+        "Orphadata inheritance via Orphanet ID 9503, 9504 for condition "
+        "'Condition F3'"
+        in result.evidence_sources
+    )
+    assert not any(
+        "could not be paired" in source
+        for source in result.evidence_sources
+    )
+    assert not any(
+        "other ClinVar conditions" in source
+        for source in result.evidence_sources
+    )
+
+
+def test_offline_provider_placeholders_dropped_with_paired_ids(
+    tmp_path: Path,
+) -> None:
+    disease_causing = "Disease-causing germline mutation(s) in"
+    rows = [
+        _row(
+            pos=1860,
+            GeneSymbol="GENEG",
+            PhenotypeList="Condition G1|Not specified|Condition G2",
+            PhenotypeIDS=(
+                "Orphanet:9601|Orphanet:9602|MedGen:C9"
+            ),
+        )
+    ]
+    index = _build(
+        tmp_path,
+        rows,
+        gene_disorders=[
+            {
+                "orpha_code": "9601",
+                "associations": [
+                    {
+                        "type": disease_causing,
+                        "symbols": ["GENEG"],
+                    }
+                ],
+            }
+        ],
+        inheritance_disorders=[
+            {
+                "orpha_code": "9601",
+                "inheritance": ["Autosomal recessive"],
+            },
+            {
+                "orpha_code": "9602",
+                "inheritance": ["Autosomal dominant"],
+            },
+        ],
+        index_name="placeholder_alignment.sqlite",
+    )
+
+    with OfflineAnnotationProvider(
+        index.index_path,
+        "GRCh38",
+    ) as provider:
+        result = provider.annotate(
+            _variant(gene="GENEG", position=1860)
+        )
+
+    assert result is not None
+    assert result.condition == "Condition G1"
+    assert result.inheritance == "Autosomal recessive"
+    assert (
+        "Orphadata inheritance via Orphanet ID 9601 for condition "
+        "'Condition G1'"
+        in result.evidence_sources
+    )
+    assert (
+        "other ClinVar conditions: Condition G2"
+        in result.evidence_sources
+    )
+    assert not any(
+        "Not specified" in source
+        for source in result.evidence_sources
+    )
+    assert not any(
+        "Autosomal dominant" in source
+        for source in result.evidence_sources
+    )
+
+
+def test_offline_provider_semicolon_grouped_conditions_pair_ids_and_dedupe(
+    tmp_path: Path,
+) -> None:
+    disease_causing = "Disease-causing germline mutation(s) in"
+    rows = [
+        _row(
+            pos=1900,
+            GeneSymbol="GENEA",
+            PhenotypeList="Condition A1;Not provided;Condition A2",
+            PhenotypeIDS=(
+                "MedGen:C1;MedGen:C2;Orphanet:9701"
+            ),
+        ),
+        _row(
+            pos=1910,
+            GeneSymbol="GENEA",
+            PhenotypeList="Condition D;Not specified|condition d",
+            PhenotypeIDS=(
+                "Orphanet:9701;MedGen:C3|Orphanet:9702"
+            ),
+        ),
+    ]
+    index = _build(
+        tmp_path,
+        rows,
+        gene_disorders=[
+            {
+                "orpha_code": "9701",
+                "associations": [
+                    {
+                        "type": disease_causing,
+                        "symbols": ["GENEA"],
+                    }
+                ],
+            },
+            {
+                "orpha_code": "9702",
+                "associations": [
+                    {
+                        "type": disease_causing,
+                        "symbols": ["GENEA"],
+                    }
+                ],
+            },
+        ],
+        inheritance_disorders=[
+            {
+                "orpha_code": "9701",
+                "inheritance": ["Autosomal recessive"],
+            },
+            {
+                "orpha_code": "9702",
+                "inheritance": ["Autosomal recessive"],
+            },
+        ],
+        index_name="semicolon_grouped.sqlite",
+    )
+    variant = _variant(
+        gene="GENEA",
+        position=1900,
+        condition="Prior condition",
+        inheritance="Prior inheritance",
+        evidence_sources=["Prior evidence"],
+    )
+    original = variant.model_copy(deep=True)
+
+    with OfflineAnnotationProvider(
+        index.index_path,
+        "GRCh38",
+    ) as provider:
+        grouped = provider.annotate(variant)
+        grouped_again = provider.annotate(variant)
+        deduped = provider.annotate(
+            _variant(gene="GENEA", position=1910)
+        )
+
+    assert grouped is not None
+    assert grouped_again is not None
+    assert deduped is not None
+    assert grouped == grouped_again
+    assert variant == original
+    assert grouped.condition == "Condition A2"
+    assert ";" not in str(grouped.condition)
+    assert "|" not in str(grouped.condition)
+    assert grouped.inheritance == "Autosomal recessive"
+    assert (
+        "Orphadata inheritance via Orphanet ID 9701 for condition "
+        "'Condition A2'"
+        in grouped.evidence_sources
+    )
+    assert (
+        "other ClinVar conditions: Condition A1"
+        in grouped.evidence_sources
+    )
+    assert not any(
+        "Not provided" in source
+        for source in grouped.evidence_sources
+    )
+
+    assert deduped.condition == "Condition D"
+    assert deduped.inheritance == "Autosomal recessive"
+    assert (
+        "Orphadata inheritance via Orphanet ID 9701, 9702 for "
+        "condition 'Condition D'"
+        in deduped.evidence_sources
+    )
+    assert not any(
+        "other ClinVar conditions" in source
+        for source in deduped.evidence_sources
+    )
+
+
+def test_offline_provider_semicolon_grouped_conditions_conflict_is_ambiguous(
+    tmp_path: Path,
+) -> None:
+    rows = [
+        _row(
+            pos=1920,
+            GeneSymbol="GENEB",
+            PhenotypeList="Condition B1;Condition B2",
+            PhenotypeIDS="Orphanet:9711;Orphanet:9712",
+        )
+    ]
+    index = _build(
+        tmp_path,
+        rows,
+        inheritance_disorders=[
+            {
+                "orpha_code": "9711",
+                "inheritance": ["Autosomal recessive"],
+            },
+            {
+                "orpha_code": "9712",
+                "inheritance": ["Autosomal dominant"],
+            },
+        ],
+        index_name="semicolon_conflict.sqlite",
+    )
+
+    with OfflineAnnotationProvider(
+        index.index_path,
+        "GRCh38",
+    ) as provider:
+        result = provider.annotate(
+            _variant(gene="GENEB", position=1920)
+        )
+
+    assert result is not None
+    assert result.condition == "Condition B1"
+    assert result.inheritance is None
+    assert (
+        "ambiguous inheritance values across conditions: "
+        "Condition B1: Autosomal recessive; "
+        "Condition B2: Autosomal dominant"
+        in result.evidence_sources
+    )
+    assert (
+        "other ClinVar conditions: Condition B2"
+        in result.evidence_sources
+    )
+    assert not any(
+        "Orphadata inheritance via gene-level" in source
+        for source in result.evidence_sources
+    )
+
+
+def test_offline_provider_semicolon_count_mismatch_is_unpaired(
+    tmp_path: Path,
+) -> None:
+    disease_causing = "Disease-causing germline mutation(s) in"
+    rows = [
+        _row(
+            pos=1930,
+            GeneSymbol="GENEC",
+            PhenotypeList="Named condition C1;Named condition C2",
+            PhenotypeIDS="Orphanet:9721",
+        )
+    ]
+    index = _build(
+        tmp_path,
+        rows,
+        gene_disorders=[
+            {
+                "orpha_code": "9721",
+                "associations": [
+                    {
+                        "type": disease_causing,
+                        "symbols": ["GENEC"],
+                    }
+                ],
+            }
+        ],
+        inheritance_disorders=[
+            {
+                "orpha_code": "9721",
+                "inheritance": ["Autosomal recessive"],
+            }
+        ],
+        index_name="semicolon_mismatch.sqlite",
+    )
+
+    with OfflineAnnotationProvider(
+        index.index_path,
+        "GRCh38",
+    ) as provider:
+        result = provider.annotate(
+            _variant(gene="GENEC", position=1930)
+        )
+
+    assert result is not None
+    assert result.condition == "Named condition C1"
+    assert result.inheritance is None
+    assert (
+        "condition/id lists could not be paired for one ClinVar record"
+        in result.evidence_sources
+    )
+    assert (
+        "No Orphadata inheritance found for condition "
+        "'Named condition C1'; gene-level inference not applied to a "
+        "named condition."
+        in result.evidence_sources
+    )
+    assert (
+        "other ClinVar conditions: Named condition C2"
+        in result.evidence_sources
+    )
+    assert not any(
+        "Orphadata inheritance via gene-level" in source
+        for source in result.evidence_sources
+    )
+    assert not any(
+        "Autosomal recessive" in source
+        for source in result.evidence_sources
+    )
+
+
+def test_offline_provider_named_condition_without_link_skips_gene_fallback(
+    tmp_path: Path,
+) -> None:
+    disease_causing = "Disease-causing germline mutation(s) in"
+    rows = [
+        _row(
+            pos=1940,
+            GeneSymbol="HPS3",
+            PhenotypeList="Hepatocellular carcinoma",
+            PhenotypeIDS="MedGen:C0,OMIM:114550",
+        ),
+        _row(
+            pos=1950,
+            GeneSymbol="HPS3",
+            PhenotypeList="Hepatocellular carcinoma",
+            PhenotypeIDS="Orphanet:9003",
+        ),
+    ]
+    index = _build(
+        tmp_path,
+        rows,
+        gene_disorders=[
+            {
+                "orpha_code": "9002",
+                "associations": [
+                    {
+                        "type": disease_causing,
+                        "symbols": ["HPS3"],
+                    }
+                ],
+            },
+            {
+                "orpha_code": "9003",
+                "associations": [
+                    {
+                        "type": disease_causing,
+                        "symbols": ["HPS3"],
+                    }
+                ],
+            },
+        ],
+        inheritance_disorders=[
+            {
+                "orpha_code": "9002",
+                "inheritance": ["Autosomal recessive"],
+            }
+        ],
+        index_name="named_condition_no_link.sqlite",
+    )
+
+    with OfflineAnnotationProvider(
+        index.index_path,
+        "GRCh38",
+    ) as provider:
+        named_without_ids = provider.annotate(
+            _variant(gene="HPS3", position=1940)
+        )
+        named_with_unusable_id = provider.annotate(
+            _variant(gene="HPS3", position=1950)
+        )
+
+    expected_evidence = (
+        "No Orphadata inheritance found for condition "
+        "'Hepatocellular carcinoma'; gene-level inference not applied "
+        "to a named condition."
+    )
+    assert named_without_ids is not None
+    assert named_with_unusable_id is not None
+    for result in (named_without_ids, named_with_unusable_id):
+        assert result.condition == "Hepatocellular carcinoma"
+        assert result.inheritance is None
+        assert expected_evidence in result.evidence_sources
+        assert not any(
+            "Orphadata inheritance via gene-level" in source
+            for source in result.evidence_sources
+        )
+        assert not any(
+            "all linked disorders agree" in source
+            for source in result.evidence_sources
+        )
+
+
+def test_offline_provider_generic_labels_use_gene_level_fallback(
+    tmp_path: Path,
+) -> None:
+    disease_causing = "Disease-causing germline mutation(s) in"
+    rows = [
+        _row(
+            pos=1960,
+            GeneSymbol="GENEJ",
+            PhenotypeList="GENEJ-related disorder",
+            PhenotypeIDS="",
+        ),
+        _row(
+            pos=1965,
+            GeneSymbol="GENEJ",
+            PhenotypeList="GENEJ-related disease",
+            PhenotypeIDS="Orphanet:9802",
+        ),
+        _row(
+            pos=1970,
+            GeneSymbol="GENEK",
+            PhenotypeList="genek-related syndrome",
+            PhenotypeIDS="",
+        ),
+    ]
+    index = _build(
+        tmp_path,
+        rows,
+        gene_disorders=[
+            {
+                "orpha_code": "9801",
+                "associations": [
+                    {
+                        "type": disease_causing,
+                        "symbols": ["GENEJ"],
+                    }
+                ],
+            },
+            {
+                "orpha_code": "9802",
+                "associations": [
+                    {
+                        "type": disease_causing,
+                        "symbols": ["GENEJ"],
+                    }
+                ],
+            },
+            {
+                "orpha_code": "9811",
+                "associations": [
+                    {
+                        "type": disease_causing,
+                        "symbols": ["GENEK"],
+                    }
+                ],
+            },
+            {
+                "orpha_code": "9812",
+                "associations": [
+                    {
+                        "type": disease_causing,
+                        "symbols": ["GENEK"],
+                    }
+                ],
+            },
+        ],
+        inheritance_disorders=[
+            {
+                "orpha_code": "9801",
+                "inheritance": ["Autosomal recessive"],
+            },
+            {
+                "orpha_code": "9811",
+                "inheritance": ["Autosomal recessive"],
+            },
+            {
+                "orpha_code": "9812",
+                "inheritance": ["Autosomal dominant"],
+            },
+        ],
+        index_name="generic_gene_level.sqlite",
+    )
+
+    with OfflineAnnotationProvider(
+        index.index_path,
+        "GRCh38",
+    ) as provider:
+        generic_agree = provider.annotate(
+            _variant(gene="GENEJ", position=1960)
+        )
+        generic_unusable_id = provider.annotate(
+            _variant(gene="GENEJ", position=1965)
+        )
+        generic_ambiguous = provider.annotate(
+            _variant(gene="GENEK", position=1970)
+        )
+
+    assert generic_agree is not None
+    assert generic_unusable_id is not None
+    assert generic_ambiguous is not None
+    for result in (generic_agree, generic_unusable_id):
+        assert result.inheritance == "Autosomal recessive"
+        assert (
+            "Orphadata inheritance via gene-level "
+            "(all linked disorders agree)"
+            in result.evidence_sources
+        )
+    assert generic_agree.condition == "GENEJ-related disorder"
+    assert generic_unusable_id.condition == "GENEJ-related disease"
+
+    assert generic_ambiguous.condition == "genek-related syndrome"
+    assert generic_ambiguous.inheritance is None
+    assert any(
+        "Orphadata inheritance via gene-level: ambiguous inheritance "
+        "values:" in source
+        and "Autosomal dominant" in source
+        and "Autosomal recessive" in source
+        for source in generic_ambiguous.evidence_sources
+    )
+
+
+def test_offline_provider_placeholder_only_condition_uses_gene_fallback(
+    tmp_path: Path,
+) -> None:
+    disease_causing = "Disease-causing germline mutation(s) in"
+    rows = [
+        _row(
+            pos=1980,
+            GeneSymbol="GENEL",
+            PhenotypeList="Not provided|Not specified",
+            PhenotypeIDS="MedGen:C1|MedGen:C2",
+        )
+    ]
+    index = _build(
+        tmp_path,
+        rows,
+        gene_disorders=[
+            {
+                "orpha_code": "9901",
+                "associations": [
+                    {
+                        "type": disease_causing,
+                        "symbols": ["GENEL"],
+                    }
+                ],
+            }
+        ],
+        inheritance_disorders=[
+            {
+                "orpha_code": "9901",
+                "inheritance": ["Autosomal recessive"],
+            }
+        ],
+        index_name="placeholder_only.sqlite",
+    )
+
+    with OfflineAnnotationProvider(
+        index.index_path,
+        "GRCh38",
+    ) as provider:
+        result = provider.annotate(
+            _variant(gene="GENEL", position=1980)
+        )
+
+    assert result is not None
+    assert result.condition is None
+    assert result.inheritance == "Autosomal recessive"
+    assert (
+        "Orphadata inheritance via gene-level "
+        "(all linked disorders agree)"
+        in result.evidence_sources
+    )
+    assert not any(
+        "other ClinVar conditions" in source
+        for source in result.evidence_sources
+    )
+    assert not any(
+        "Not provided" in source or "Not specified" in source
+        for source in result.evidence_sources
     )
 
 

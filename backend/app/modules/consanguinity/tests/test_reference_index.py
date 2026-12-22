@@ -36,6 +36,80 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _write_real_product6_edge_cases(path: Path) -> Path:
+    path.write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<NJDBOR>
+  <DisorderList count="1">
+    <Disorder id=":1" class="Disorder">
+      <Name lang="en">Real-style disorder</Name>
+      <DisorderGeneAssociationList count="5">
+        <DisorderGeneAssociation id=":1" class="DisorderGeneAssociation">
+          <Type id=":218" class="DisorderGeneAssociationType">
+            <Name lang="en">Disease-causing germline mutation(s) in</Name>
+          </Type>
+          <Gene id=":101" class="Gene">
+            <Name lang="en">gene one</Name>
+            <Smb>GENEA</Smb>
+            <SynonymSymbolList count="0"></SynonymSymbolList>
+            <PreviousSymbolList count="0"></PreviousSymbolList>
+            <OrphaNumber>900001</OrphaNumber>
+          </Gene>
+          <SourceOfValidation>1[PMID]</SourceOfValidation>
+        </DisorderGeneAssociation>
+        <DisorderGeneAssociation id=":2" class="DisorderGeneAssociation">
+          <Type id=":218" class="DisorderGeneAssociationType">
+            <Name lang="en">Disease-causing germline mutation(s) in</Name>
+          </Type>
+          <Gene id=":102" class="Gene">
+            <Name lang="en">gene two</Name>
+            <Smb>   </Smb>
+            <Symbol>GENEB</Symbol>
+            <OrphaNumber>900002</OrphaNumber>
+          </Gene>
+        </DisorderGeneAssociation>
+        <DisorderGeneAssociation id=":3" class="DisorderGeneAssociation">
+          <Type id=":218" class="DisorderGeneAssociationType">
+            <Name lang="en">Disease-causing germline mutation(s) in</Name>
+          </Type>
+          <Gene id=":103" class="Gene">
+            <Name lang="en">gene three</Name>
+            <Smb>   </Smb>
+            <OrphaNumber>900003</OrphaNumber>
+          </Gene>
+        </DisorderGeneAssociation>
+        <DisorderGeneAssociation id=":4" class="DisorderGeneAssociation">
+          <Type id=":219" class="DisorderGeneAssociationType">
+            <Name lang="en">Major susceptibility factor in</Name>
+          </Type>
+          <Gene id=":104" class="Gene">
+            <Smb>IGNORED1</Smb>
+            <OrphaNumber>900004</OrphaNumber>
+          </Gene>
+        </DisorderGeneAssociation>
+        <DisorderGeneAssociation id=":5" class="DisorderGeneAssociation">
+          <Type id=":220" class="DisorderGeneAssociationType">
+            <Name lang="en">Candidate gene tested in</Name>
+          </Type>
+          <Gene id=":105" class="Gene">
+            <Symbol>IGNORED2</Symbol>
+            <OrphaNumber>900005</OrphaNumber>
+          </Gene>
+        </DisorderGeneAssociation>
+      </DisorderGeneAssociationList>
+      <OrphaCode>123456</OrphaCode>
+      <DisorderGroup id=":394" class="DisorderGroup">
+        <Name lang="en">Disorder</Name>
+      </DisorderGroup>
+    </Disorder>
+  </DisorderList>
+</NJDBOR>
+""",
+        encoding="utf-8",
+    )
+    return path
+
+
 def test_build_reference_index_shuffled_headers_metadata_and_skips(
     tmp_path: Path,
 ) -> None:
@@ -292,6 +366,7 @@ def test_build_reference_index_reads_gzip_clinvar_and_shuffled_rows(
         rows,
         clinvar_filename="synthetic_variant_summary.tsv.gz",
         index_name="gzip_reference.sqlite",
+        strict=False,
     )
 
     assert index.info.clinvar_rows_total == 2
@@ -346,6 +421,7 @@ def test_build_reference_index_refuses_overwrite_and_force_is_atomic(
         tmp_path,
         [clinvar_row(PositionVCF="800", VariationID="8001")],
         index_name="atomic.sqlite",
+        strict=False,
     )
     original_bytes = index.index_path.read_bytes()
 
@@ -386,6 +462,7 @@ def test_build_reference_index_refuses_overwrite_and_force_is_atomic(
         index.inheritance_path,
         index.index_path,
         force=True,
+        strict=False,
     )
     assert forced_info.clinvar_rows_indexed == 1
     assert list(tmp_path.glob(f".{index.index_path.name}.*.tmp")) == []
@@ -501,6 +578,7 @@ def test_orphadata_gene_and_inheritance_parsing_filters_and_namespaces(
         ],
         namespace="http://example.test/ns",
         index_name="orphanet_filter.sqlite",
+        strict=False,
     )
 
     assert index.info.orphanet_gene_associations_indexed == 3
@@ -532,3 +610,238 @@ def test_orphadata_gene_and_inheritance_parsing_filters_and_namespaces(
         ("601", "Autosomal recessive"),
         ("602", "Autosomal dominant"),
     ]
+
+
+def test_real_product6_structure_reads_smb_type_and_late_orpha_code(
+    tmp_path: Path,
+) -> None:
+    clinvar_path = write_clinvar_summary(
+        tmp_path / "real_structure_clinvar.tsv",
+        [clinvar_row(PositionVCF="1900", VariationID="19001")],
+    )
+    genes_path = _write_real_product6_edge_cases(
+        tmp_path / "real_structure_product6.xml"
+    )
+    inheritance_path = write_orphadata_inheritance_xml(
+        tmp_path / "real_structure_product9.xml",
+        [
+            {
+                "orpha_code": "123456",
+                "name": "Real-style disorder",
+                "inheritance": ["Autosomal recessive"],
+            }
+        ],
+        real_structure=True,
+    )
+    out_path = tmp_path / "real_structure.sqlite"
+
+    info = build_reference_index(
+        clinvar_path,
+        genes_path,
+        inheritance_path,
+        out_path,
+    )
+
+    expected_type_counts = {
+        "Candidate gene tested in": 1,
+        "Disease-causing germline mutation(s) in": 3,
+        "Major susceptibility factor in": 1,
+    }
+    assert info.orphanet_gene_associations_indexed == 2
+    assert info.orphanet_gene_associations_ignored == 3
+    assert info.orphanet_inheritance_rows == 1
+    assert info.orphanet_gene_association_types == expected_type_counts
+
+    with sqlite3.connect(out_path) as connection:
+        gene_rows = connection.execute(
+            """
+            SELECT orpha_code, disorder_name, gene_symbol, association_type
+            FROM gene_associations
+            ORDER BY gene_symbol
+            """
+        ).fetchall()
+        inheritance_rows = connection.execute(
+            """
+            SELECT orpha_code, inheritance_name
+            FROM disorder_inheritance
+            """
+        ).fetchall()
+        stored_types = connection.execute(
+            """
+            SELECT value FROM metadata
+            WHERE key = 'orphanet_gene_association_types'
+            """
+        ).fetchone()[0]
+
+    assert gene_rows == [
+        (
+            "123456",
+            "Real-style disorder",
+            "GENEA",
+            "Disease-causing germline mutation(s) in",
+        ),
+        (
+            "123456",
+            "Real-style disorder",
+            "GENEB",
+            "Disease-causing germline mutation(s) in",
+        ),
+    ]
+    assert inheritance_rows == [("123456", "Autosomal recessive")]
+    assert json.loads(stored_types) == expected_type_counts
+    assert read_index_info(out_path) == info
+
+    # Older indexes may not have this additive summary key.
+    with sqlite3.connect(out_path) as connection:
+        connection.execute(
+            """
+            DELETE FROM metadata
+            WHERE key = 'orphanet_gene_association_types'
+            """
+        )
+    assert read_index_info(out_path).orphanet_gene_association_types == {}
+
+
+@pytest.mark.parametrize(
+    ("empty_source", "expected_count"),
+    [
+        ("clinvar", "clinvar_rows_indexed=0"),
+        ("genes", "orphanet_gene_associations_indexed=0"),
+        ("inheritance", "orphanet_inheritance_rows=0"),
+    ],
+)
+def test_strict_build_guard_names_zero_count_source_and_structure(
+    tmp_path: Path,
+    empty_source: str,
+    expected_count: str,
+) -> None:
+    rows = (
+        []
+        if empty_source == "clinvar"
+        else [clinvar_row(PositionVCF="2000", VariationID="20001")]
+    )
+    gene_disorders = (
+        []
+        if empty_source == "genes"
+        else [
+            {
+                "orpha_code": "700",
+                "associations": [
+                    {
+                        "type": "Disease-causing germline mutation(s) in",
+                        "symbols": ["GUARDED"],
+                    }
+                ],
+            }
+        ]
+    )
+    inheritance_disorders = (
+        []
+        if empty_source == "inheritance"
+        else [
+            {
+                "orpha_code": "700",
+                "inheritance": ["Autosomal recessive"],
+            }
+        ]
+    )
+    clinvar_path = write_clinvar_summary(
+        tmp_path / "guard_clinvar.tsv",
+        rows,
+    )
+    genes_path = write_orphadata_genes_xml(
+        tmp_path / "guard_product6.xml",
+        gene_disorders,
+        real_structure=True,
+    )
+    inheritance_path = write_orphadata_inheritance_xml(
+        tmp_path / "guard_product9.xml",
+        inheritance_disorders,
+        real_structure=True,
+    )
+    out_path = tmp_path / "guard_should_not_exist.sqlite"
+
+    with pytest.raises(ValueError) as exc_info:
+        build_reference_index(
+            clinvar_path,
+            genes_path,
+            inheritance_path,
+            out_path,
+        )
+
+    message = str(exc_info.value)
+    source_path = {
+        "clinvar": clinvar_path,
+        "genes": genes_path,
+        "inheritance": inheritance_path,
+    }[empty_source]
+    assert expected_count in message
+    assert source_path.name in message
+    assert "structure" in message.casefold()
+    assert "strict" in message.casefold()
+    assert not out_path.exists()
+    assert list(tmp_path.glob(f".{out_path.name}.*.tmp")) == []
+
+
+def test_strict_false_and_cli_no_strict_allow_empty_inputs(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    clinvar_path = write_clinvar_summary(
+        tmp_path / "empty_clinvar.tsv",
+        [],
+    )
+    genes_path = write_orphadata_genes_xml(
+        tmp_path / "empty_product6.xml",
+        [],
+        real_structure=True,
+    )
+    inheritance_path = write_orphadata_inheritance_xml(
+        tmp_path / "empty_product9.xml",
+        [],
+        real_structure=True,
+    )
+    out_path = tmp_path / "empty_allowed.sqlite"
+
+    info = build_reference_index(
+        clinvar_path,
+        genes_path,
+        inheritance_path,
+        out_path,
+        strict=False,
+    )
+
+    assert info.clinvar_rows_indexed == 0
+    assert info.orphanet_gene_associations_indexed == 0
+    assert info.orphanet_inheritance_rows == 0
+    assert info.orphanet_gene_association_types == {}
+    assert out_path.is_file()
+    assert read_index_info(out_path) == info
+
+    cli_out_path = tmp_path / "empty_cli.sqlite"
+    build_args = [
+        "build",
+        "--clinvar",
+        str(clinvar_path),
+        "--orphadata-genes",
+        str(genes_path),
+        "--orphadata-inheritance",
+        str(inheritance_path),
+        "--out",
+        str(cli_out_path),
+    ]
+
+    with pytest.raises(SystemExit) as exc_info:
+        main(build_args)
+    assert exc_info.value.code == 2
+    assert not cli_out_path.exists()
+    capsys.readouterr()
+
+    assert main([*build_args, "--no-strict"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["clinvar_rows_indexed"] == 0
+    assert payload["orphanet_gene_associations_indexed"] == 0
+    assert payload["orphanet_inheritance_rows"] == 0
+    assert payload["orphanet_gene_association_types"] == {}
+    assert cli_out_path.is_file()
+    assert list(tmp_path.glob(f".{cli_out_path.name}.*.tmp")) == []

@@ -9,7 +9,7 @@ import os
 import sqlite3
 import tempfile
 import xml.etree.ElementTree as ET
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, Optional
@@ -38,18 +38,27 @@ DISEASE_CAUSING_MARKER = "disease-causing germline mutation"
 
 # Element names assumed for the Orphadata product6 and product9 XML formats.
 ASSUMED_GENE_XML_ELEMENTS = (
-    "JDBOR/DisorderList/Disorder",
+    "NJDBOR/DisorderList/Disorder",  # Real Orphadata product6 root.
+    "JDBOR/DisorderList/Disorder",  # Synthetic/legacy root.
     "Disorder/OrphaCode",
     "Disorder/Name",
     "DisorderGeneAssociationList/DisorderGeneAssociation",
+    # Synthetic/legacy layout.
     "DisorderGeneAssociationType/Name",
     "Gene/Symbol",
+    # Real Orphadata product6 layout.
+    "DisorderGeneAssociation/Type/Name",
+    "Gene/Smb",
 )
 ASSUMED_INHERITANCE_XML_ELEMENTS = (
-    "JDBOR/DisorderList/Disorder",
+    "NJDBOR/DisorderList/Disorder",  # Real Orphadata product9 root.
+    "JDBOR/DisorderList/Disorder",  # Synthetic/legacy root.
     "Disorder/OrphaCode",
-    "TypeOfInheritanceList/TypeOfInheritance",
-    "TypeOfInheritance/Name",
+    # Synthetic/legacy layout.
+    "TypeOfInheritanceList/TypeOfInheritance/Name",
+    # Real Orphadata product9 layout.
+    "DisorderTypeOfInheritanceAssociationList/"
+    "DisorderTypeOfInheritanceAssociation/TypeOfInheritance/Name",
 )
 
 
@@ -70,6 +79,9 @@ class IndexInfo:
     orphanet_gene_associations_ignored: int
     orphanet_inheritance_rows: int
     source_files: Dict[str, Dict[str, Any]]
+    orphanet_gene_association_types: Dict[str, int] = field(
+        default_factory=dict
+    )
 
 
 def _progress(progress: Optional[Callable[[str], Any]], message: str) -> None:
@@ -328,12 +340,32 @@ def _index_clinvar(
     return total, indexed
 
 
+def _association_type_element(
+    association: ET.Element,
+) -> Optional[ET.Element]:
+    for child in association:
+        if _local_name(child.tag) in {
+            "Type",
+            "DisorderGeneAssociationType",
+        }:
+            return child
+    for child in association:
+        if (child.get("class") or "").strip() == (
+            "DisorderGeneAssociationType"
+        ):
+            return child
+    return None
+
+
 def _index_orphadata_genes(
     connection: sqlite3.Connection,
     path: Path,
+    type_counts: Optional[Dict[str, int]] = None,
 ) -> tuple[int, int]:
     indexed = 0
     ignored = 0
+    if type_counts is None:
+        type_counts = {}
 
     for _event, elem in ET.iterparse(str(path), events=("end",)):
         if _local_name(elem.tag) != "Disorder":
@@ -347,14 +379,15 @@ def _index_orphadata_genes(
             "DisorderGeneAssociation",
         ):
             association_type = ""
-            type_elem = _first_descendant(
-                association,
-                "DisorderGeneAssociationType",
-            )
+            type_elem = _association_type_element(association)
             if type_elem is not None:
                 association_type = _direct_child_text(type_elem, "Name")
                 if not association_type:
                     association_type = (type_elem.text or "").strip()
+
+            type_counts[association_type] = (
+                type_counts.get(association_type, 0) + 1
+            )
 
             is_disease_causing = (
                 DISEASE_CAUSING_MARKER
@@ -362,7 +395,9 @@ def _index_orphadata_genes(
             )
             symbols: list[str] = []
             for gene_elem in _iter_descendants(association, "Gene"):
-                symbol = _direct_child_text(gene_elem, "Symbol")
+                symbol = _direct_child_text(gene_elem, "Smb")
+                if not symbol:
+                    symbol = _direct_child_text(gene_elem, "Symbol")
                 if symbol:
                     symbols.append(symbol)
 
@@ -505,6 +540,7 @@ def build_reference_index(
     progress: Optional[Callable[[str], Any]] = None,
     *,
     force: bool = False,
+    strict: bool = True,
 ) -> IndexInfo:
     """
     Build an offline SQLite reference index from ClinVar variant_summary
@@ -512,7 +548,8 @@ def build_reference_index(
 
     The index is written to a temporary file in the output directory and
     atomically moved into place after the build succeeds. Existing output
-    is not overwritten unless ``force`` is True.
+    is not overwritten unless ``force`` is True. Unless ``strict`` is
+    False, the build fails if any of the three indexed row counts is zero.
     """
 
     clinvar_file = Path(clinvar_path)
@@ -567,10 +604,13 @@ def build_reference_index(
         )
 
         _progress(progress, "indexing Orphadata genes")
+        gene_type_counts: Dict[str, int] = {}
         gene_indexed, gene_ignored = _index_orphadata_genes(
             connection,
             genes_file,
+            gene_type_counts,
         )
+        gene_type_counts = dict(sorted(gene_type_counts.items()))
 
         _progress(progress, "indexing Orphadata inheritance")
         inheritance_rows = _index_orphadata_inheritance(
@@ -581,6 +621,39 @@ def build_reference_index(
         clinvar_skipped = int(
             clinvar_total - clinvar_indexed
         )
+
+        if strict:
+            zero_count_failures: list[str] = []
+            if clinvar_indexed == 0:
+                zero_count_failures.append(
+                    "clinvar_rows_indexed=0 "
+                    f"(ClinVar source: {clinvar_file}); check the "
+                    "ClinVar TSV header and variant/allele coordinate "
+                    "structure"
+                )
+            if gene_indexed == 0:
+                zero_count_failures.append(
+                    "orphanet_gene_associations_indexed=0 "
+                    f"(Orphadata genes source: {genes_file}); check "
+                    "product6 XML structure (Disorder/OrphaCode, "
+                    "DisorderGeneAssociationType/Name or "
+                    "DisorderGeneAssociation/Type/Name, and Gene/Smb or "
+                    "Gene/Symbol)"
+                )
+            if inheritance_rows == 0:
+                zero_count_failures.append(
+                    "orphanet_inheritance_rows=0 "
+                    "(Orphadata inheritance source: "
+                    f"{inheritance_file}); check product9 XML structure "
+                    "(Disorder/OrphaCode and TypeOfInheritance/Name)"
+                )
+            if zero_count_failures:
+                raise ValueError(
+                    "Reference index build sanity check failed in strict "
+                    "mode; pass strict=False or --no-strict to allow "
+                    "zero-count inputs: "
+                    + "; ".join(zero_count_failures)
+                )
 
         _set_metadata(connection, "schema_version", SCHEMA_VERSION)
         _set_metadata(connection, "indexed_at", indexed_at)
@@ -619,6 +692,11 @@ def build_reference_index(
             connection,
             "orphanet_gene_associations_ignored",
             gene_ignored,
+        )
+        _set_metadata(
+            connection,
+            "orphanet_gene_association_types",
+            gene_type_counts,
         )
         _set_metadata(
             connection,
@@ -684,6 +762,7 @@ def build_reference_index(
         orphanet_gene_associations_ignored=gene_ignored,
         orphanet_inheritance_rows=inheritance_rows,
         source_files=source_files,
+        orphanet_gene_association_types=gene_type_counts,
     )
 
 
@@ -736,6 +815,19 @@ def read_index_info(index_path: str | Path) -> IndexInfo:
             if source_raw is not None
             else {}
         )
+        association_types_raw = _metadata_value(
+            connection,
+            "orphanet_gene_association_types",
+        )
+        association_types_raw_value = (
+            json.loads(association_types_raw)
+            if association_types_raw is not None
+            else {}
+        )
+        association_types = {
+            str(key): int(value)
+            for key, value in dict(association_types_raw_value).items()
+        }
         indexed_at = _metadata_value(connection, "indexed_at") or ""
 
         return IndexInfo(
@@ -756,6 +848,7 @@ def read_index_info(index_path: str | Path) -> IndexInfo:
                 "orphanet_inheritance_rows"
             ),
             source_files=dict(source_files),
+            orphanet_gene_association_types=association_types,
         )
     except sqlite3.DatabaseError as exc:
         raise ValueError(
@@ -786,6 +879,16 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Overwrite an existing output index.",
     )
+    build_parser.add_argument(
+        "--no-strict",
+        dest="strict",
+        action="store_false",
+        default=True,
+        help=(
+            "Allow a build when ClinVar rows indexed, Orphadata gene "
+            "associations indexed, or Orphadata inheritance rows is zero."
+        ),
+    )
 
     info_parser = subparsers.add_parser(
         "info",
@@ -809,6 +912,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                 args.orphadata_inheritance,
                 args.out,
                 force=args.force,
+                strict=args.strict,
             )
         else:
             info = read_index_info(args.index)

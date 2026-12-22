@@ -132,6 +132,12 @@ _DEVELOPMENT_MAPPING_CAVEAT = (
     "which is not authoritative."
 )
 
+_GENE_LEVEL_INHERITANCE_CAVEAT = (
+    "Inheritance model was inferred at gene level (all Orphadata "
+    "disorders linked to this gene agree), not from this variant's "
+    "specific condition."
+)
+
 _ENGINE_FALLBACK_REASON = (
     "The risk engine could not calculate offspring probabilities for the "
     "resolved inheritance model and parental genotypes."
@@ -1454,6 +1460,19 @@ def _build_unassigned_findings(
     return results
 
 
+def _has_gene_level_evidence(finding: RiskFinding) -> bool:
+    for variant in (
+        list(finding.parent1_variants)
+        + list(finding.parent2_variants)
+    ):
+        if any(
+            "Orphadata inheritance via gene-level" in str(source)
+            for source in variant.evidence_sources
+        ):
+            return True
+    return False
+
+
 def _finding_sort_key(finding: RiskFinding) -> tuple:
     variant_ids = tuple(
         variant.variant_id or ""
@@ -1544,6 +1563,13 @@ def build_findings(
 
     findings.sort(key=_finding_sort_key)
     _ensure_unique_finding_ids(findings)
+
+    for finding in findings:
+        if _has_gene_level_evidence(finding):
+            _append_unique(
+                finding.caveats,
+                _GENE_LEVEL_INHERITANCE_CAVEAT,
+            )
 
     return FindingList(
         findings,

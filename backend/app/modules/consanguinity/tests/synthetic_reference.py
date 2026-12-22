@@ -98,6 +98,7 @@ def write_orphadata_genes_xml(
     disorders: Iterable[dict[str, Any]],
     *,
     namespace: str | None = None,
+    real_structure: bool = False,
 ) -> Path:
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
@@ -107,9 +108,12 @@ def write_orphadata_genes_xml(
     for index, disorder in enumerate(disorders, start=1):
         orpha_code = escape(str(disorder["orpha_code"]))
         name = escape(str(disorder.get("name", "Synthetic disorder")))
-        lines.append(f'<Disorder id="{index}">')
-        lines.append(f"<OrphaCode>{orpha_code}</OrphaCode>")
-        lines.append(f"<Name>{name}</Name>")
+        lines.append(f'<Disorder id="{index}" class="Disorder">')
+        if real_structure:
+            lines.append(f'<Name lang="en">{name}</Name>')
+        else:
+            lines.append(f"<OrphaCode>{orpha_code}</OrphaCode>")
+            lines.append(f"<Name>{name}</Name>")
         associations = list(disorder.get("associations", []))
         lines.append(
             f'<DisorderGeneAssociationList count="{len(associations)}">'
@@ -122,23 +126,73 @@ def write_orphadata_genes_xml(
                 str(association.get("type", ""))
             )
             symbols = list(association.get("symbols", []))
-            lines.append(
-                f'<DisorderGeneAssociation id="{assoc_index}">'
+            association_class = (
+                ' class="DisorderGeneAssociation"'
+                if real_structure
+                else ""
             )
             lines.append(
-                '<DisorderGeneAssociationType id="1">'
-                f"<Name>{assoc_type}</Name>"
-                "</DisorderGeneAssociationType>"
+                f'<DisorderGeneAssociation id="{assoc_index}"'
+                f"{association_class}>"
             )
+            if real_structure:
+                lines.append(
+                    '<Type id=":218" '
+                    'class="DisorderGeneAssociationType">'
+                    f'<Name lang="en">{assoc_type}</Name>'
+                    "</Type>"
+                )
+            else:
+                lines.append(
+                    '<DisorderGeneAssociationType id="1">'
+                    f"<Name>{assoc_type}</Name>"
+                    "</DisorderGeneAssociationType>"
+                )
             for gene_index, symbol in enumerate(symbols, start=1):
                 escaped_symbol = escape(str(symbol))
-                lines.append(f'<Gene id="{gene_index}">')
+                if real_structure:
+                    lines.append(
+                        f'<Gene id="{gene_index}" class="Gene">'
+                    )
+                    lines.append(
+                        f'<Name lang="en">'
+                        f"Synthetic gene {gene_index}</Name>"
+                    )
+                    lines.append(f"<Smb>{escaped_symbol}</Smb>")
+                    lines.append(
+                        '<SynonymSymbolList count="0">'
+                        "</SynonymSymbolList>"
+                    )
+                    lines.append(
+                        '<PreviousSymbolList count="0">'
+                        "</PreviousSymbolList>"
+                    )
+                    lines.append(
+                        f"<OrphaNumber>{900000 + gene_index}"
+                        "</OrphaNumber>"
+                    )
+                    lines.append("</Gene>")
+                else:
+                    lines.append(f'<Gene id="{gene_index}">')
+                    lines.append(
+                        f"<Symbol>{escaped_symbol}</Symbol>"
+                    )
+                    lines.append("</Gene>")
+            if real_structure:
                 lines.append(
-                    f"<Symbol>{escaped_symbol}</Symbol>"
+                    "<SourceOfValidation>"
+                    "Synthetic validation"
+                    "</SourceOfValidation>"
                 )
-                lines.append("</Gene>")
             lines.append("</DisorderGeneAssociation>")
         lines.append("</DisorderGeneAssociationList>")
+        if real_structure:
+            lines.append(f"<OrphaCode>{orpha_code}</OrphaCode>")
+            lines.append(
+                '<DisorderGroup id=":394" class="DisorderGroup">'
+                '<Name lang="en">Disorder</Name>'
+                "</DisorderGroup>"
+            )
         lines.append("</Disorder>")
     lines.extend(["</DisorderList>", "</JDBOR>"])
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -150,6 +204,7 @@ def write_orphadata_inheritance_xml(
     disorders: Iterable[dict[str, Any]],
     *,
     namespace: str | None = None,
+    real_structure: bool = False,
 ) -> Path:
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
@@ -160,23 +215,58 @@ def write_orphadata_inheritance_xml(
         orpha_code = escape(str(disorder["orpha_code"]))
         name = escape(str(disorder.get("name", "Synthetic disorder")))
         inheritance_names = list(disorder.get("inheritance", []))
-        lines.append(f'<Disorder id="{index}">')
-        lines.append(f"<OrphaCode>{orpha_code}</OrphaCode>")
-        lines.append(f"<Name>{name}</Name>")
-        lines.append(
-            f'<TypeOfInheritanceList count="{len(inheritance_names)}">'
-        )
-        for inheritance_index, inheritance_name in enumerate(
-            inheritance_names,
-            start=1,
-        ):
-            escaped_inheritance = escape(str(inheritance_name))
+        lines.append(f'<Disorder id="{index}" class="Disorder">')
+        if real_structure:
+            lines.append(f'<Name lang="en">{name}</Name>')
             lines.append(
-                f'<TypeOfInheritance id="{inheritance_index}">'
-                f"<Name>{escaped_inheritance}</Name>"
-                "</TypeOfInheritance>"
+                "<DisorderTypeOfInheritanceAssociationList "
+                f'count="{len(inheritance_names)}">'
             )
-        lines.append("</TypeOfInheritanceList>")
+            for inheritance_index, inheritance_name in enumerate(
+                inheritance_names,
+                start=1,
+            ):
+                escaped_inheritance = escape(str(inheritance_name))
+                lines.append(
+                    "<DisorderTypeOfInheritanceAssociation "
+                    f'id="{inheritance_index}" '
+                    'class="DisorderTypeOfInheritanceAssociation">'
+                )
+                lines.append(
+                    '<TypeOfInheritance id=":285" '
+                    'class="TypeOfInheritance">'
+                    f'<Name lang="en">{escaped_inheritance}</Name>'
+                    "</TypeOfInheritance>"
+                )
+                lines.append(
+                    "</DisorderTypeOfInheritanceAssociation>"
+                )
+            lines.append(
+                "</DisorderTypeOfInheritanceAssociationList>"
+            )
+            lines.append(f"<OrphaCode>{orpha_code}</OrphaCode>")
+            lines.append(
+                '<DisorderGroup id=":394" class="DisorderGroup">'
+                '<Name lang="en">Disorder</Name>'
+                "</DisorderGroup>"
+            )
+        else:
+            lines.append(f"<OrphaCode>{orpha_code}</OrphaCode>")
+            lines.append(f"<Name>{name}</Name>")
+            lines.append(
+                f'<TypeOfInheritanceList count="{len(inheritance_names)}">'
+            )
+            for inheritance_index, inheritance_name in enumerate(
+                inheritance_names,
+                start=1,
+            ):
+                escaped_inheritance = escape(str(inheritance_name))
+                lines.append(
+                    f'<TypeOfInheritance id="{inheritance_index}">'
+                    f"<Name>{escaped_inheritance}</Name>"
+                    "</TypeOfInheritance>"
+                )
+            lines.append("</TypeOfInheritanceList>")
         lines.append("</Disorder>")
     lines.extend(["</DisorderList>", "</JDBOR>"])
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -205,6 +295,8 @@ def build_synthetic_index(
     header: list[str] | None = None,
     namespace: str | None = None,
     force: bool = False,
+    strict: bool = True,
+    real_structure: bool = False,
 ) -> SyntheticIndex:
     clinvar_path = write_clinvar_summary(
         tmp_path / clinvar_filename,
@@ -215,11 +307,13 @@ def build_synthetic_index(
         tmp_path / genes_filename,
         list(gene_disorders or []),
         namespace=namespace,
+        real_structure=real_structure,
     )
     inheritance_path = write_orphadata_inheritance_xml(
         tmp_path / inheritance_filename,
         list(inheritance_disorders or []),
         namespace=namespace,
+        real_structure=real_structure,
     )
     index_path = tmp_path / index_name
     info = build_reference_index(
@@ -228,6 +322,7 @@ def build_synthetic_index(
         inheritance_path,
         index_path,
         force=force,
+        strict=strict,
     )
     return SyntheticIndex(
         index_path=index_path,

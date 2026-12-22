@@ -414,6 +414,73 @@ def test_shared_variant_dev_mapping_only_adds_not_authoritative_caveat(
     )
 
 
+def test_shared_variant_gene_level_evidence_adds_caveat_only_when_present(
+    make_variant: Callable[..., GeneticVariant],
+) -> None:
+    expected_caveat = (
+        "Inheritance model was inferred at gene level (all Orphadata "
+        "disorders linked to this gene agree), not from this variant's "
+        "specific condition."
+    )
+    gene_level_variant = make_variant(
+        condition="Cystic fibrosis",
+        inheritance="autosomal_recessive",
+        evidence_sources=[
+            "ClinVar",
+            "Orphadata inheritance via gene-level "
+            "(all linked disorders agree)",
+        ],
+    )
+    direct_variant = make_variant(
+        condition="Cystic fibrosis",
+        inheritance="autosomal_recessive",
+        evidence_sources=[
+            "ClinVar",
+            "Orphadata inheritance via Orphanet ID 1080 for condition "
+            "'Cystic fibrosis'",
+        ],
+    )
+    named_no_link_variant = make_variant(
+        condition="Cystic fibrosis",
+        inheritance="autosomal_recessive",
+        evidence_sources=[
+            "ClinVar",
+            "No Orphadata inheritance found for condition "
+            "'Cystic fibrosis'; gene-level inference not applied to a "
+            "named condition.",
+        ],
+    )
+
+    _, gene_level_findings = _build(
+        _profile("parent1", [gene_level_variant]),
+        _profile("parent2", [gene_level_variant]),
+    )
+    _, direct_findings = _build(
+        _profile("parent1", [direct_variant]),
+        _profile("parent2", [direct_variant]),
+    )
+    _, named_no_link_findings = _build(
+        _profile("parent1", [named_no_link_variant]),
+        _profile("parent2", [named_no_link_variant]),
+    )
+
+    gene_level_finding = gene_level_findings[0]
+    direct_finding = direct_findings[0]
+    named_no_link_finding = named_no_link_findings[0]
+    assert gene_level_finding.eligibility == FindingEligibility.ELIGIBLE
+    assert gene_level_finding.reason_code == EligibilityReason.CALCULATED
+    assert gene_level_finding.caveats.count(expected_caveat) == 1
+    assert direct_finding.eligibility == FindingEligibility.ELIGIBLE
+    assert direct_finding.reason_code == EligibilityReason.CALCULATED
+    assert expected_caveat not in direct_finding.caveats
+    assert not any(
+        "gene level" in caveat for caveat in direct_finding.caveats
+    )
+    assert named_no_link_finding.eligibility == FindingEligibility.ELIGIBLE
+    assert named_no_link_finding.reason_code == EligibilityReason.CALCULATED
+    assert expected_caveat not in named_no_link_finding.caveats
+
+
 def test_shared_variant_unparseable_inheritance_names_raw_text(
     make_variant: Callable[..., GeneticVariant],
 ) -> None:
