@@ -1,0 +1,10 @@
+# Runtime dependencies directly imported (or required for request parsing)
+# by Module 4 code. Versions reflect the current development environment.
+fastapi==0.123.9
+pydantic==2.13.4
+python-multipart==0.0.20
+starlette==0.50.0
+
+# Test-only dependencies used by Module 4 tests.
+httpx==0.28.1
+pytest==9.2.0

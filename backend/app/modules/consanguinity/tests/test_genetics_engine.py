@@ -5,6 +5,8 @@ import pytest
 from app.modules.consanguinity.genetics_engine import (
     CarrierStatus,
     InheritanceMode,
+    ParentGenotype,
+    calculate_offspring_risk,
     punnett_square,
 )
 
@@ -55,90 +57,67 @@ def test_autosomal_recessive_punnett_square_golden(
     assert result["unaffected"] == pytest.approx(expected["unaffected"])
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "X-linked recessive is not implemented and currently returns "
-        "the 0.33/0.34/0.33 uniform fallback."
-    ),
-)
 def test_x_linked_recessive_does_not_use_uniform_fallback() -> None:
-    result = punnett_square(
-        CarrierStatus.CARRIER,
-        CarrierStatus.UNAFFECTED,
+    result = calculate_offspring_risk(
         InheritanceMode.X_LINKED_RECESSIVE,
+        ParentGenotype.HET,
+        ParentGenotype.HEMI_REF,
     )
 
-    fallback = {"affected": 0.33, "carrier": 0.34, "unaffected": 0.33}
-    assert result != fallback
+    assert result.calculable is True
+    assert result.affected_probability == pytest.approx(0.25)
+    assert result.carrier_probability == pytest.approx(0.25)
+    assert result.unaffected_probability == pytest.approx(0.50)
+    assert result.to_dict() != {
+        "affected": 0.33,
+        "carrier": 0.34,
+        "unaffected": 0.33,
+    }
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Autosomal-recessive carrier x unknown currently guesses a "
-        "distribution (12.5% affected) instead of reporting not calculable."
-    ),
-)
-def test_ar_carrier_unknown_does_not_assume_unknown_parent_is_carrier() -> None:
-    try:
-        result = punnett_square(
+def test_ar_carrier_unknown_reports_not_calculable() -> None:
+    result = calculate_offspring_risk(
+        InheritanceMode.AUTOSOMAL_RECESSIVE,
+        ParentGenotype.HET,
+        ParentGenotype.UNKNOWN,
+    )
+
+    assert result.calculable is False
+    assert result.reason
+    assert result.affected_probability is None
+    assert result.carrier_probability is None
+    assert result.unaffected_probability is None
+
+    with pytest.raises(ValueError):
+        punnett_square(
             CarrierStatus.CARRIER,
             CarrierStatus.UNKNOWN,
             InheritanceMode.AUTOSOMAL_RECESSIVE,
         )
-    except (ValueError, NotImplementedError):
-        return
-
-    if result is None:
-        return
-
-    affected = result.get("affected")
-    assert affected is None or affected != pytest.approx(0.125)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Autosomal-recessive unknown x unknown currently returns "
-        "25/50/25 instead of reporting not calculable."
-    ),
-)
-def test_ar_unknown_unknown_does_not_return_guessed_distribution() -> None:
-    try:
-        result = punnett_square(
-            CarrierStatus.UNKNOWN,
-            CarrierStatus.UNKNOWN,
-            InheritanceMode.AUTOSOMAL_RECESSIVE,
-        )
-    except (ValueError, NotImplementedError):
-        return
-
-    if result is None:
-        return
-
-    guessed = (
-        result.get("affected") == pytest.approx(0.25)
-        and result.get("carrier") == pytest.approx(0.50)
-        and result.get("unaffected") == pytest.approx(0.25)
+def test_ar_unknown_unknown_reports_not_calculable() -> None:
+    result = calculate_offspring_risk(
+        InheritanceMode.AUTOSOMAL_RECESSIVE,
+        ParentGenotype.UNKNOWN,
+        ParentGenotype.UNKNOWN,
     )
-    assert not guessed
+
+    assert result.calculable is False
+    assert result.reason
+    assert result.affected_probability is None
+    assert result.carrier_probability is None
+    assert result.unaffected_probability is None
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Autosomal-dominant homozygous affected parent x unaffected is "
-        "currently treated like heterozygous and yields 50% affected "
-        "instead of 100%."
-    ),
-)
 def test_autosomal_dominant_homozygous_affected_parent_x_unaffected() -> None:
-    result = punnett_square(
-        CarrierStatus.AFFECTED,
-        CarrierStatus.UNAFFECTED,
+    result = calculate_offspring_risk(
         InheritanceMode.AUTOSOMAL_DOMINANT,
+        ParentGenotype.HOM_ALT,
+        ParentGenotype.HOM_REF,
     )
 
-    assert result["affected"] == pytest.approx(1.0)
-    assert result["unaffected"] == pytest.approx(0.0)
+    assert result.calculable is True
+    assert result.affected_probability == pytest.approx(1.0)
+    assert result.unaffected_probability == pytest.approx(0.0)
+    assert result.genotype_probabilities["het"] == pytest.approx(1.0)

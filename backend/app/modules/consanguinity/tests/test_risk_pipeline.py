@@ -95,13 +95,6 @@ def test_consanguinity_context_first_cousin_has_no_numeric_risk_percentage() -> 
     assert re.search(r"\d+(?:\.\d+)?\s*%", context) is None
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Variant keys do not normalize the 'chr' prefix, so chr11 and 11 "
-        "are not recognized as the same shared variant."
-    ),
-)
 def test_same_variant_with_chr_prefix_difference_is_shared(
     make_variant: Callable[..., GeneticVariant],
 ) -> None:
@@ -126,13 +119,6 @@ def test_same_variant_with_chr_prefix_difference_is_shared(
     assert len(risks) == 1
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "uncertain_variant_count is hardcoded to 0 in "
-        "build_assessment_response."
-    ),
-)
 def test_uncertain_variant_count_reflects_vus_variants(
     make_variant: Callable[..., GeneticVariant],
 ) -> None:
