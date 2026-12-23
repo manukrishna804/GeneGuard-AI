@@ -1,6 +1,39 @@
+import os
 from pathlib import Path
+from typing import Optional
 
 
+def get_prs_dev_limit() -> Optional[int]:
+    """
+    Optional development cap from the PRS_DEV_LIMIT environment
+    variable. Default is no cap (returns None).
+
+    Example:
+        PRS_DEV_LIMIT=5000
+    """
+
+    raw_value = os.getenv("PRS_DEV_LIMIT")
+
+    if raw_value is None or not raw_value.strip():
+        return None
+
+    try:
+        limit = int(raw_value)
+    except ValueError as exc:
+        raise ValueError(
+            "PRS_DEV_LIMIT must be a positive integer."
+        ) from exc
+
+    if limit <= 0:
+        raise ValueError(
+            "PRS_DEV_LIMIT must be a positive integer."
+        )
+
+    return limit
+
+
+# Note: legacy "development_limit" entries below are ignored.
+# Use PRS_DEV_LIMIT when a temporary development cap is needed.
 PRS_MODELS = {
     "Type 2 diabetes": {
         "pgs_id": "PGS005336",

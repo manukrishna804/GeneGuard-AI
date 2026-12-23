@@ -1,6 +1,152 @@
 from pathlib import Path
 from typing import Dict, List, Optional, Iterable, Tuple
+import gzip
+import re
 import subprocess
+import tempfile
+
+from .variant_matcher import normalize_chromosome
+
+
+def _open_vcf_text(path: Path):
+    with path.open("rb") as raw_file:
+        magic = raw_file.read(2)
+
+    if magic == b"\x1f\x8b":
+        return gzip.open(
+            path,
+            "rt",
+            encoding="utf-8",
+            errors="replace",
+        )
+
+    return path.open(
+        "r",
+        encoding="utf-8",
+        errors="replace",
+    )
+
+
+def _read_vcf_header_lines(path: Path) -> List[str]:
+    lines: List[str] = []
+
+    try:
+        with _open_vcf_text(path) as file:
+            for line in file:
+                if not line.startswith("#"):
+                    break
+                lines.append(line.strip())
+                if line.startswith("#CHROM"):
+                    break
+    except OSError:
+        return []
+
+    return lines
+
+
+def normalize_genome_build(value) -> Optional[str]:
+    if value is None:
+        return None
+
+    text = str(value).strip().upper()
+
+    if not text or text in {
+        "NR",
+        "NA",
+        "N/A",
+        "UNKNOWN",
+        "NONE",
+        ".",
+    }:
+        return None
+
+    if "GRCH38" in text or "HG38" in text or "B38" in text:
+        return "GRCh38"
+
+    if "GRCH37" in text or "HG19" in text or "B37" in text:
+        return "GRCh37"
+
+    return None
+
+
+def _parse_contig_attrs(line: str) -> Dict[str, str]:
+    match = re.search(r"<(.+)>", line)
+
+    if not match:
+        return {}
+
+    attrs: Dict[str, str] = {}
+
+    for part in match.group(1).split(","):
+        if "=" not in part:
+            continue
+        key, value = part.split("=", 1)
+        attrs[key.strip().lower()] = value.strip().strip('"')
+
+    return attrs
+
+
+def detect_vcf_build(vcf_path: str) -> Optional[str]:
+    path = Path(vcf_path)
+
+    if not path.exists():
+        return None
+
+    reference_build = None
+    assembly_build = None
+    length_build = None
+
+    for line in _read_vcf_header_lines(path):
+
+        if line.startswith("##reference="):
+            value = line.split("=", 1)[1]
+            reference_build = (
+                normalize_genome_build(value)
+                or reference_build
+            )
+
+        elif line.startswith("##contig="):
+            attrs = _parse_contig_attrs(line)
+
+            if assembly_build is None:
+                assembly_build = normalize_genome_build(
+                    attrs.get("assembly")
+                )
+
+            contig_id = attrs.get("id")
+            length = attrs.get("length")
+
+            if (
+                contig_id
+                and length
+                and length.isdigit()
+                and normalize_chromosome(contig_id) == "1"
+            ):
+                if int(length) == 249250621:
+                    length_build = "GRCh37"
+                elif int(length) == 248956422:
+                    length_build = "GRCh38"
+
+    return assembly_build or reference_build or length_build
+
+
+def _get_vcf_contig_map(vcf_path: Path) -> Dict[str, str]:
+    contig_map: Dict[str, str] = {}
+
+    for line in _read_vcf_header_lines(vcf_path):
+
+        if not line.startswith("##contig="):
+            continue
+
+        attrs = _parse_contig_attrs(line)
+        contig_id = attrs.get("id")
+
+        if contig_id:
+            contig_map[
+                normalize_chromosome(contig_id)
+            ] = contig_id
+
+    return contig_map
 
 
 def _merge_positions(
@@ -157,61 +303,100 @@ def parse_vcf(
 
     if positions is not None:
 
+        contig_map = _get_vcf_contig_map(path)
+
+        mapped_positions = []
+
+        for chrom, pos in positions:
+            normalized = normalize_chromosome(chrom)
+            mapped_positions.append(
+                (
+                    contig_map.get(normalized, str(chrom)),
+                    int(pos),
+                )
+            )
+
         merged_ranges = _merge_positions(
-            positions,
+            mapped_positions,
             gap=100_000,
         )
 
+        requested_by_chrom: Dict[str, set] = {}
+
         for chrom, ranges in merged_ranges.items():
+            requested_positions = set()
+            for _, _, requested in ranges:
+                requested_positions.update(requested)
+            requested_by_chrom[str(chrom)] = requested_positions
 
-            for start, end, requested_positions in ranges:
+        regions_file = tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            suffix=".txt",
+            delete=False,
+        )
 
-                region = f"{chrom}:{start}-{end}"
+        regions_path = Path(regions_file.name)
 
-                command = [
-                    "wsl",
-                    "bcftools",
-                    "query",
-                    "-s",
-                    sample_id,
-                    "-f",
-                    format_string,
-                    "-r",
-                    region,
-                    vcf_wsl_path,
-                ]
+        try:
 
-                result = _run_bcftools(command)
+            with regions_file:
+                for chrom, ranges in merged_ranges.items():
+                    for start, end, _ in ranges:
+                        regions_file.write(
+                            f"{chrom}\t{start}\t{end}\n"
+                        )
 
-                for line in result.stdout.splitlines():
+            command = [
+                "wsl",
+                "bcftools",
+                "query",
+                "-s",
+                sample_id,
+                "-f",
+                format_string,
+                "-R",
+                _windows_to_wsl_path(regions_path),
+                vcf_wsl_path,
+            ]
 
-                    if not line.strip():
-                        continue
+            result = _run_bcftools(command)
 
-                    columns = line.split("\t")
+            for line in result.stdout.splitlines():
 
-                    if len(columns) < 6:
-                        continue
+                if not line.strip():
+                    continue
 
-                    chrom_value = columns[0]
-                    pos = int(columns[1])
+                columns = line.split("\t")
 
-                    if (
-                        chrom_value != chrom
-                        or pos not in requested_positions
-                    ):
-                        continue
+                if len(columns) < 6:
+                    continue
 
-                    variants.append(
-                        {
-                            "chrom": chrom_value,
-                            "pos": pos,
-                            "id": columns[2],
-                            "ref": columns[3],
-                            "alt": columns[4],
-                            "genotype": columns[5],
-                        }
+                chrom_value = columns[0]
+                pos = int(columns[1])
+
+                if (
+                    pos
+                    not in requested_by_chrom.get(
+                        chrom_value,
+                        set(),
                     )
+                ):
+                    continue
+
+                variants.append(
+                    {
+                        "chrom": chrom_value,
+                        "pos": pos,
+                        "id": columns[2],
+                        "ref": columns[3],
+                        "alt": columns[4],
+                        "genotype": columns[5],
+                    }
+                )
+
+        finally:
+            regions_path.unlink(missing_ok=True)
 
     # ---------------------------------------------------------
     # RS-ID-based lookup

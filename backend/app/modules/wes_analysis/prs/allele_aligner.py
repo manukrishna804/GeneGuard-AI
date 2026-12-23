@@ -1,48 +1,77 @@
-from typing import Dict
+from typing import Dict, List, Optional
+
+from .variant_matcher import normalize_chromosome
+
+
+_ACGT = {"A", "C", "G", "T"}
+_AUTOSOMES = {str(chrom) for chrom in range(1, 23)}
+_STRAND_AMBIGUOUS_PAIRS = {
+    frozenset({"A", "T"}),
+    frozenset({"C", "G"}),
+}
+
+
+def _is_strand_ambiguous(
+    effect: str,
+    other: str,
+) -> bool:
+    if effect not in _ACGT or other not in _ACGT:
+        return False
+
+    return (
+        effect != other
+        and frozenset({effect, other}) in _STRAND_AMBIGUOUS_PAIRS
+    )
+
+
+def _align_result(
+    match: Dict,
+    alignment_status: str,
+    effect_allele_index: Optional[int] = None,
+    is_multiallelic: bool = False,
+) -> Dict:
+    return {
+        **match,
+        "alignment_status": alignment_status,
+        "effect_allele_index": effect_allele_index,
+        "is_multiallelic": is_multiallelic,
+    }
 
 
 def align_effect_allele(match: Dict) -> Dict:
     """
-    Determine the effect-allele dosage from a matched VCF variant.
+    Align the PGS effect allele to the patient VCF alleles.
 
-    The PGS model always provides:
-        effect_allele
+    Returns an alignment_status and the VCF allele index of the
+    effect allele (0 = REF, 1.. = ALT index).
 
-    Some PGS files also provide:
-        other_allele
-
-    The VCF provides:
-        REF
-        ALT
-        GT
-
-    Alignment rules:
-
-    1. If PGS other_allele is available:
-       REF == other_allele and ALT == effect_allele
-           -> ALIGNED
-
-       REF == effect_allele and ALT == other_allele
-           -> REVERSED
-
-    2. If PGS other_allele is unavailable:
-       ALT == effect_allele
-           -> ALIGNED
-
-       REF == effect_allele
-           -> REVERSED
-
-    Otherwise:
-        ALLELE_MISMATCH
+    Rules:
+    - Non-ACGT effect alleles (for example I/D indels) -> UNSUPPORTED.
+    - A/T or C/G pairs -> AMBIGUOUS (strand cannot be inferred safely).
+    - Biallelic ALT == effect -> ALIGNED (index 1).
+    - Biallelic REF == effect -> REVERSED (index 0).
+    - Multi-allelic ALT list -> find effect among ALTs; if absent,
+      ALLELE_MISMATCH.
     """
 
     vcf_variant = match.get("vcf_variant")
 
     if not vcf_variant:
-        return {
-            **match,
-            "alignment_status": "NOT_FOUND",
-        }
+        return _align_result(
+            match,
+            "NOT_FOUND",
+        )
+
+    chrom = normalize_chromosome(
+        match.get("chrom")
+        or vcf_variant.get("chrom", "")
+    )
+
+    if chrom not in _AUTOSOMES:
+        return _align_result(
+            match,
+            "NON_AUTOSOMAL",
+        )
 
     ref = str(
         vcf_variant.get("ref", "")
@@ -60,43 +89,121 @@ def align_effect_allele(match: Dict) -> Dict:
         match.get("other_allele", "")
     ).upper()
 
-    if not effect:
-        return {
-            **match,
-            "alignment_status": "ALLELE_MISMATCH",
-        }
+    if effect not in _ACGT:
+        return _align_result(
+            match,
+            "UNSUPPORTED",
+        )
+
+    alt_alleles: List[str] = [
+        allele.strip()
+        for allele in alt.split(",")
+        if allele.strip()
+    ]
 
     # --------------------------------------------------
-    # Models with an explicit other allele
+    # Strand-ambiguous SNPs are excluded, never guessed.
+    #
+    # Use the PGS other_allele when provided. For biallelic
+    # rsID-only models, infer the counterpart from REF/ALT.
+    # Multi-allelic ALTs are matched by explicit index below.
     # --------------------------------------------------
+
+    candidate_partners = []
+
+    if other:
+        candidate_partners.append(other)
+    elif len(alt_alleles) <= 1:
+        candidate_partners.extend(
+            allele
+            for allele in [ref, *alt_alleles]
+            if allele and allele != effect
+        )
+
+    if any(
+        _is_strand_ambiguous(effect, partner)
+        for partner in candidate_partners
+    ):
+        return _align_result(
+            match,
+            "AMBIGUOUS",
+        )
+
+    if not alt_alleles:
+        return _align_result(
+            match,
+            "ALLELE_MISMATCH",
+        )
+
+    # --------------------------------------------------
+    # Multi-allelic VCF site
+    # --------------------------------------------------
+
+    if len(alt_alleles) > 1:
+
+        if effect in alt_alleles:
+            return _align_result(
+                match,
+                "ALIGNED",
+                alt_alleles.index(effect) + 1,
+                is_multiallelic=True,
+            )
+
+        if effect == ref:
+            return _align_result(
+                match,
+                "MULTIALLELIC_REF_EFFECT",
+                is_multiallelic=True,
+            )
+
+        return _align_result(
+            match,
+            "ALLELE_MISMATCH",
+            is_multiallelic=True,
+        )
+
+    # --------------------------------------------------
+    # Biallelic VCF site
+    # --------------------------------------------------
+
+    alt = alt_alleles[0]
 
     if other:
 
         if ref == other and alt == effect:
-            alignment_status = "ALIGNED"
+            return _align_result(
+                match,
+                "ALIGNED",
+                1,
+            )
 
-        elif ref == effect and alt == other:
-            alignment_status = "REVERSED"
+        if ref == effect and alt == other:
+            return _align_result(
+                match,
+                "REVERSED",
+                0,
+            )
 
-        else:
-            alignment_status = "ALLELE_MISMATCH"
+        return _align_result(
+            match,
+            "ALLELE_MISMATCH",
+        )
 
-    # --------------------------------------------------
-    # RS-ID-only models without other_allele
-    # --------------------------------------------------
+    if alt == effect:
+        return _align_result(
+            match,
+            "ALIGNED",
+            1,
+        )
 
-    else:
+    if ref == effect:
+        return _align_result(
+            match,
+            "REVERSED",
+            0,
+        )
 
-        if alt == effect:
-            alignment_status = "ALIGNED"
-
-        elif ref == effect:
-            alignment_status = "REVERSED"
-
-        else:
-            alignment_status = "ALLELE_MISMATCH"
-
-    return {
-        **match,
-        "alignment_status": alignment_status,
-    }
+    return _align_result(
+        match,
+        "ALLELE_MISMATCH",
+    )

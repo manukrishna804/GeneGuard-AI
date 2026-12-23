@@ -1,10 +1,10 @@
-from typing import Dict
+from typing import Dict, Tuple
 
-from .model_registry import PRS_MODELS
+from .model_registry import PRS_MODELS, get_prs_dev_limit
 from .pgs_model import load_pgs_model
 
 
-_MODEL_CACHE: Dict[str, dict] = {}
+_MODEL_CACHE: Dict[Tuple[str, object], dict] = {}
 
 
 def get_prs_model(disease: str) -> dict:
@@ -13,6 +13,9 @@ def get_prs_model(disease: str) -> dict:
 
     The model files are static, so they are loaded once and
     reused across requests.
+
+    By default the full model is loaded (no development cap).
+    An optional cap can be enabled only with PRS_DEV_LIMIT.
     """
 
     if disease not in PRS_MODELS:
@@ -20,17 +23,22 @@ def get_prs_model(disease: str) -> dict:
             f"No PRS model configured for disease: {disease}"
         )
 
-    if disease not in _MODEL_CACHE:
-        config = PRS_MODELS[disease]
+    config = PRS_MODELS[disease]
+    dev_limit = get_prs_dev_limit()
+    cache_key = (disease, dev_limit)
 
-        _MODEL_CACHE[disease] = load_pgs_model(
+    if cache_key not in _MODEL_CACHE:
+
+        model = load_pgs_model(
             str(config["path"]),
-            max_variants=config.get(
-                "development_limit"
-            ),
+            max_variants=dev_limit,
         )
 
-    return _MODEL_CACHE[disease]
+        model["model_truncated"] = dev_limit is not None
+
+        _MODEL_CACHE[cache_key] = model
+
+    return _MODEL_CACHE[cache_key]
 
 
 def clear_model_cache() -> None:

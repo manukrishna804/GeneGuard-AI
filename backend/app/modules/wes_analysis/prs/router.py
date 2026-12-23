@@ -265,9 +265,6 @@ async def calculate_prs(
                     ),
                     disease=disease,
                     sample_id=vcf_sample_id,
-                    max_variants=model.get(
-                        "development_limit"
-                    ),
                     match_type=model[
                         "match_type"
                     ],

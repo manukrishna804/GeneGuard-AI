@@ -1,41 +1,61 @@
-from typing import Dict, List
+from typing import Dict, List, Optional
+
+from .prs_calculator import resolve_match_dosage
 
 
 def calculate_prs_qc(
     matches: List[Dict],
     total_model_variants: int,
+    model_truncated: bool = False,
+    published_variant_count: Optional[int] = None,
 ) -> Dict:
 
-    matched = sum(
-        1
-        for match in matches
-        if match.get("status") == "MATCHED"
-    )
+    n_total = total_model_variants
 
-    aligned = sum(
-        1
-        for match in matches
-        if (
-            match.get("status") == "MATCHED"
-            and match.get("alignment_status") == "ALIGNED"
-        )
-    )
+    n_matched = 0
+    n_scored = 0
+    total_abs_weight = 0.0
+    scored_abs_weight = 0.0
 
-    missing = total_model_variants - matched
+    for match in matches:
+
+        beta = float(match.get("beta") or 0.0)
+        total_abs_weight += abs(beta)
+
+        if match.get("status") != "MATCHED":
+            continue
+
+        n_matched += 1
+
+        dosage, _ = resolve_match_dosage(match)
+
+        if dosage is None:
+            continue
+
+        n_scored += 1
+        scored_abs_weight += abs(beta)
+
+    missing = n_total - n_matched
 
     coverage = (
-        matched / total_model_variants
-        if total_model_variants
+        n_scored / n_total
+        if n_total
         else 0.0
     )
 
     alignment_rate = (
-        aligned / matched
-        if matched
+        n_scored / n_matched
+        if n_matched
         else 0.0
     )
 
-    if aligned == 0:
+    weight_fraction = (
+        scored_abs_weight / total_abs_weight
+        if total_abs_weight
+        else 0.0
+    )
+
+    if n_scored == 0:
         status = "INSUFFICIENT_COVERAGE"
 
     elif coverage < 0.80:
@@ -45,37 +65,17 @@ def calculate_prs_qc(
         status = "CALCULATED"
 
     return {
-        "total_model_variants": total_model_variants,
-        "matched_variants": matched,
-        "aligned_variants": aligned,
+        "total_model_variants": n_total,
+        "matched_variants": n_matched,
+        "aligned_variants": n_scored,
         "missing_variants": missing,
         "coverage": coverage,
         "alignment_rate": alignment_rate,
+        "n_total": n_total,
+        "n_matched": n_matched,
+        "n_scored": n_scored,
+        "weight_fraction": weight_fraction,
+        "model_truncated": bool(model_truncated),
+        "published_variant_count": published_variant_count,
         "status": status,
     }
-if __name__ == "__main__":
-
-    from .vcf_parser import parse_vcf
-    from .pgs_model import load_pgs_model
-    from .variant_matcher import match_variants
-
-    vcf = parse_vcf(
-        "app/modules/wes_analysis/prs/synthetic.vcf"
-    )
-
-    pgs = load_pgs_model(
-        "app/modules/wes_analysis/prs/synthetic_pgs.tsv"
-    )
-
-    matches = match_variants(
-        vcf,
-        pgs,
-    )
-
-    result = calculate_prs_qc(
-        matches,
-        total_model_variants=len(pgs),
-    )
-
-    print("\nPRS QC:")
-    print(result)
