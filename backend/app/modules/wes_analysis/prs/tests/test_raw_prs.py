@@ -321,7 +321,9 @@ def test_pipeline_exposes_exclusion_counts(monkeypatch):
         match_type="rsid",
     )
 
-    assert result["prs"] == 0.0
+    assert result["status"] == "INSUFFICIENT_COVERAGE"
+    assert result["prs"] is None
+    assert result["score_100"] is None
     assert result["excluded_ambiguous"] == 1
     assert result["excluded_missing_gt"] == 0
     assert result["excluded_unsupported"] == 0

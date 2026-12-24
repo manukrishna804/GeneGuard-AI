@@ -25,7 +25,7 @@ class PRSScore(Base):
 
     score_100 = Column(
         Float,
-        nullable=False,
+        nullable=True,
     )
 
     score_100_status = Column(
@@ -35,7 +35,7 @@ class PRSScore(Base):
 
     score_100_reference = Column(
         String(50),
-        nullable=False,
+        nullable=True,
     )
 
     __table_args__ = (

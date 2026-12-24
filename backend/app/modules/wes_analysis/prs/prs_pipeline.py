@@ -152,11 +152,15 @@ def run_prs_pipeline(
 
         if vcf_build != pgs_build:
 
-            message = (
+            warning_message = (
                 f"Cannot calculate {disease} PRS: the uploaded VCF "
                 f"is {vcf_build}, but the PGS model was built for "
                 f"{pgs_build}. Variant positions are not comparable "
                 "across genome builds."
+            )
+            message = (
+                f"{warning_message} This result was not saved; any earlier "
+                "saved result for this patient and disease is unchanged."
             )
 
             return {
@@ -171,7 +175,7 @@ def run_prs_pipeline(
                 "vcf_genome_build": vcf_build,
                 "pgs_genome_build": pgs_build,
                 "build_status": "MISMATCH",
-                "warning": message,
+                "warning": warning_message,
                 "message": message,
                 "prs": None,
                 "score_100": None,
@@ -321,23 +325,7 @@ def run_prs_pipeline(
     )
 
     # --------------------------------------------------
-    # 9. Load reference distribution
-    # --------------------------------------------------
-
-    reference_data = get_reference_data()
-
-    reference_scores = reference_data.get(disease)
-
-    score_100 = None
-
-    if reference_scores:
-        score_100 = prs_to_score_100(
-        prs_result["prs"],
-        reference_scores,
-    )
-
-    # --------------------------------------------------
-    # 10. Calculate QC
+    # 9. Calculate QC
     # --------------------------------------------------
 
     qc_result = calculate_prs_qc(
@@ -349,11 +337,39 @@ def run_prs_pipeline(
         published_variant_count=published_variant_count,
     )
 
+    status = qc_result["status"]
+    message = None
+
+    # --------------------------------------------------
+    # 10. Load reference distribution
+    # --------------------------------------------------
+
+    if status == "INSUFFICIENT_COVERAGE":
+        prs_value = None
+        score_100 = None
+        message = (
+            f"PRS could not be calculated for {disease} because none of the "
+            "matched model variants had a valid, scoreable genotype "
+            "(insufficient coverage). This result was not saved; any earlier "
+            "saved result for this patient and disease is unchanged."
+        )
+    else:
+        prs_value = prs_result["prs"]
+        reference_data = get_reference_data()
+        reference_scores = reference_data.get(disease)
+        score_100 = None
+
+        if reference_scores:
+            score_100 = prs_to_score_100(
+                prs_value,
+                reference_scores,
+            )
+
     # --------------------------------------------------
     # 11. Return result
     # --------------------------------------------------
 
-    return {
+    result = {
         "disease": disease,
         "pgs_id": pgs_result["metadata"].get("pgs_id"),
         "model_name": pgs_result["metadata"].get("pgs_name"),
@@ -364,7 +380,7 @@ def run_prs_pipeline(
         "pgs_genome_build": pgs_build,
         "build_status": build_status,
         "warning": warning,
-        "prs": prs_result["prs"],
+        "prs": prs_value,
         "score_100": score_100,
         "score_100_status": "DEVELOPMENT_ONLY",
         "score_100_reference": "synthetic",
@@ -382,8 +398,13 @@ def run_prs_pipeline(
         "rsid_only_matches": rsid_only_matches,
         "contributions": [],
         "qc": qc_result,
-        "status": qc_result["status"],
+        "status": status,
     }
+
+    if message is not None:
+        result["message"] = message
+
+    return result
 
 
 if __name__ == "__main__":

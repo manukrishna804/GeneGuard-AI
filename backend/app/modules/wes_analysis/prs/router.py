@@ -1,15 +1,16 @@
-from fastapi import APIRouter, UploadFile, File, Form, HTTPException
+from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Depends
 from pathlib import Path
 import tempfile
 import shutil
-import subprocess
 
-from app.core.database.session import SessionLocal
+from sqlalchemy.orm import Session
+
+from app.core.database.session import get_db
 
 from .models import PRSScore
 from .model_registry import PRS_MODELS
 from .prs_pipeline import run_prs_pipeline
-from .vcf_parser import _windows_to_wsl_path
+from .vcf_parser import get_vcf_sample_id
 
 
 router = APIRouter(
@@ -17,69 +18,79 @@ router = APIRouter(
     tags=["PRS"],
 )
 
+PERSISTABLE_STATUSES = {"CALCULATED", "PARTIAL_COVERAGE"}
+
+SAVE_SKIPPED_NOTICE = (
+    "This result was not saved; any earlier saved result for this patient "
+    "and disease is unchanged."
+)
+
+
+def _skip_reason(result: dict) -> str:
+    status = result.get("status")
+
+    if status == "BUILD_MISMATCH":
+        return "Genome build mismatch prevented PRS calculation."
+
+    if status == "INSUFFICIENT_COVERAGE":
+        return (
+            "Insufficient coverage: no matched variants had a valid, "
+            "scoreable genotype."
+        )
+
+    if status == "ERROR":
+        return "PRS calculation failed."
+
+    if status not in PERSISTABLE_STATUSES:
+        return f"Result status {status!r} is not eligible for saving."
+
+    return "PRS value is missing."
+
+
+def _mark_result_skipped(result: dict) -> None:
+    reason = _skip_reason(result)
+    result["saved"] = False
+    result["save_skipped_reason"] = reason
+
+    message = (
+        result.get("message")
+        or result.get("error")
+        or reason
+    )
+    lower_message = message.lower()
+
+    if (
+        "not saved" not in lower_message
+        or "earlier saved result" not in lower_message
+    ):
+        message = (
+            f"{message.rstrip()} "
+            f"{SAVE_SKIPPED_NOTICE}"
+        )
+
+    result["message"] = message
+
+
+def _mark_result_saved(result: dict) -> None:
+    result["saved"] = True
+    result["save_skipped_reason"] = None
+
 
 def _get_vcf_sample_id(vcf_path: Path) -> str:
     """
-    Read the first sample ID from the VCF header.
+    Read the single sample ID from the VCF #CHROM header line.
 
-    The VCF sample ID is used internally by bcftools.
+    The VCF sample ID is used internally by the PRS pipeline.
     It is NOT used as the application's patient_id.
     """
 
     try:
-        result = subprocess.run(
-            [
-                "wsl",
-                "bcftools",
-                "query",
-                "-l",
-                _windows_to_wsl_path(vcf_path),
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-
-    except FileNotFoundError as exc:
+        return get_vcf_sample_id(vcf_path)
+    except (ValueError, OSError) as exc:
         raise HTTPException(
-            status_code=500,
-            detail="WSL or bcftools is not available.",
+            status_code=400,
+            detail=str(exc),
         ) from exc
-
-    except subprocess.CalledProcessError as exc:
-        error_message = (
-            exc.stderr.strip()
-            or exc.stdout.strip()
-            or "Unable to read VCF sample information."
-        )
-
-        raise HTTPException(
-            status_code=400,
-            detail=error_message,
-        ) from exc
-
-    sample_ids = [
-        line.strip()
-        for line in result.stdout.splitlines()
-        if line.strip()
-    ]
-
-    if not sample_ids:
-        raise HTTPException(
-            status_code=400,
-            detail="No sample ID was found in the uploaded VCF.",
-        )
-
-    if len(sample_ids) > 1:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "The uploaded VCF contains multiple samples. "
-                "Please upload a VCF containing one patient sample."
-            ),
-        )
-
-    return sample_ids[0]
 
 
 @router.post("/calculate")
@@ -87,6 +98,7 @@ async def calculate_prs(
     patient_id: str = Form(...),
     vcf: UploadFile = File(...),
     vcf_index: UploadFile | None = File(None),
+    db: Session = Depends(get_db),
 ):
     """
     Calculate PRS for all configured diseases from one patient VCF.
@@ -98,8 +110,8 @@ async def calculate_prs(
         Patient genotype VCF (.vcf.gz).
 
     vcf_index:
-        Optional VCF index (.tbi).
-        If omitted, the backend creates it automatically.
+        Optional VCF index (.tbi). Accepted for backward compatibility
+        and ignored; PRS parsing does not require an index.
     """
 
     # --------------------------------------------------
@@ -120,6 +132,10 @@ async def calculate_prs(
 
     # --------------------------------------------------
     # Validate optional VCF index
+    #
+    # The .tbi upload is accepted for backward compatibility
+    # but ignored: the pure-Python VCF reader streams the file
+    # sequentially and does not need indexing.
     # --------------------------------------------------
 
     if vcf_index is not None:
@@ -157,10 +173,6 @@ async def calculate_prs(
         temp_dir / "input.vcf.gz"
     )
 
-    tbi_path = (
-        temp_dir / "input.vcf.gz.tbi"
-    )
-
     try:
 
         # --------------------------------------------------
@@ -171,71 +183,6 @@ async def calculate_prs(
             shutil.copyfileobj(
                 vcf.file,
                 file,
-            )
-
-        # --------------------------------------------------
-        # Save provided index OR create one
-        # --------------------------------------------------
-
-        if vcf_index is not None:
-
-            with tbi_path.open("wb") as file:
-                shutil.copyfileobj(
-                    vcf_index.file,
-                    file,
-                )
-
-        else:
-
-            try:
-                subprocess.run(
-                    [
-                        "wsl",
-                        "tabix",
-                        "-p",
-                        "vcf",
-                        _windows_to_wsl_path(vcf_path),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-
-            except FileNotFoundError as exc:
-                raise HTTPException(
-                    status_code=500,
-                    detail=(
-                        "WSL or tabix is not available "
-                        "for automatic VCF indexing."
-                    ),
-                ) from exc
-
-            except subprocess.CalledProcessError as exc:
-
-                error_message = (
-                    exc.stderr.strip()
-                    or exc.stdout.strip()
-                    or "Unknown tabix error."
-                )
-
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        "VCF index could not be created. "
-                        f"{error_message}"
-                    ),
-                ) from exc
-
-        # --------------------------------------------------
-        # Verify index
-        # --------------------------------------------------
-
-        if not tbi_path.exists():
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "VCF index (.tbi) could not be created."
-                ),
             )
 
         # --------------------------------------------------
@@ -301,13 +248,17 @@ async def calculate_prs(
         # Save results to PostgreSQL
         # --------------------------------------------------
 
-        db = SessionLocal()
-
         try:
 
             for result in results:
 
-                if result.get("status") == "ERROR":
+                status = result.get("status")
+
+                if (
+                    status not in PERSISTABLE_STATUSES
+                    or result.get("prs") is None
+                ):
+                    _mark_result_skipped(result)
                     continue
 
                 existing_score = (
@@ -328,15 +279,18 @@ async def calculate_prs(
                     )
 
                     existing_score.score_100 = (
-                        result["score_100"]
+                        result.get("score_100")
                     )
 
                     existing_score.score_100_status = (
-                        result["score_100_status"]
+                        result.get(
+                            "score_100_status",
+                            "DEVELOPMENT_ONLY",
+                        )
                     )
 
                     existing_score.score_100_reference = (
-                        result["score_100_reference"]
+                        result.get("score_100_reference")
                     )
 
                 else:
@@ -346,24 +300,26 @@ async def calculate_prs(
                             patient_id=patient_id,
                             disease=result["disease"],
                             raw_prs=result["prs"],
-                            score_100=result["score_100"],
-                            score_100_status=result[
-                                "score_100_status"
-                            ],
-                            score_100_reference=result[
+                            score_100=result.get(
+                                "score_100"
+                            ),
+                            score_100_status=result.get(
+                                "score_100_status",
+                                "DEVELOPMENT_ONLY",
+                            ),
+                            score_100_reference=result.get(
                                 "score_100_reference"
-                            ],
+                            ),
                         )
                     )
+
+                _mark_result_saved(result)
 
             db.commit()
 
         except Exception:
             db.rollback()
             raise
-
-        finally:
-            db.close()
 
         # --------------------------------------------------
         # Return results

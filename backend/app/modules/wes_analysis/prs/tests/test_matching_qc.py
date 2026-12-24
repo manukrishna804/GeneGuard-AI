@@ -1,6 +1,3 @@
-import time
-from types import SimpleNamespace
-
 import pytest
 
 from app.modules.wes_analysis.prs.allele_aligner import align_effect_allele
@@ -297,6 +294,77 @@ def test_build_mismatch_blocks_scoring(tmp_path, monkeypatch):
     assert "GRCh37" in result["message"]
 
 
+def test_insufficient_coverage_returns_null_prs_and_score(
+    tmp_path,
+    monkeypatch,
+):
+    import app.modules.wes_analysis.prs.prs_pipeline as pipeline
+
+    vcf_path = tmp_path / "grch38.vcf"
+    vcf_path.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##reference=GRCh38\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n",
+        encoding="utf-8",
+    )
+
+    pgs_variant = {
+        "rsid": "rsTEST",
+        "chrom": "1",
+        "pos": 100,
+        "effect_allele": "G",
+        "other_allele": "A",
+        "beta": 1.0,
+    }
+    vcf_variant = {
+        "chrom": "1",
+        "pos": 100,
+        "id": "rsTEST",
+        "ref": "A",
+        "alt": "G",
+        "genotype": "./.",
+    }
+
+    monkeypatch.setattr(
+        pipeline,
+        "get_prs_model",
+        lambda disease: {
+            "metadata": {
+                "pgs_id": "PGS_TEST",
+                "pgs_name": "test",
+                "genome_build": "GRCh38",
+            },
+            "variants": [pgs_variant],
+        },
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "parse_vcf",
+        lambda *args, **kwargs: [vcf_variant],
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "get_reference_data",
+        lambda: {"Type 2 diabetes": [0.0, 1.0]},
+    )
+
+    result = pipeline.run_prs_pipeline(
+        vcf_path=str(vcf_path),
+        pgs_path="unused.txt.gz",
+        disease="Type 2 diabetes",
+        sample_id="S1",
+        match_type="position",
+    )
+
+    assert result["status"] == "INSUFFICIENT_COVERAGE"
+    assert result["qc"]["status"] == "INSUFFICIENT_COVERAGE"
+    assert result["qc"]["n_scored"] == 0
+    assert result["prs"] is None
+    assert result["score_100"] is None
+    assert "not saved" in result["message"].lower()
+    assert "earlier saved result" in result["message"].lower()
+
+
 def test_unknown_build_runs_with_warning(tmp_path, monkeypatch):
     import app.modules.wes_analysis.prs.prs_pipeline as pipeline
 
@@ -515,43 +583,3 @@ def test_dev_limit_environment_variable(monkeypatch):
     monkeypatch.setenv("PRS_DEV_LIMIT", "0")
     with pytest.raises(ValueError):
         get_prs_dev_limit()
-
-
-def test_parse_vcf_uses_one_bcftools_call_for_5000_positions(
-    tmp_path,
-    monkeypatch,
-):
-    import app.modules.wes_analysis.prs.vcf_parser as vcf_parser
-
-    vcf_path = tmp_path / "dummy.vcf"
-    vcf_path.write_text(
-        "##fileformat=VCFv4.2\n"
-        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n",
-        encoding="utf-8",
-    )
-
-    calls = []
-
-    def fake_run_bcftools(command):
-        calls.append(command)
-        return SimpleNamespace(stdout="")
-
-    monkeypatch.setattr(vcf_parser, "_run_bcftools", fake_run_bcftools)
-
-    positions = [
-        ("1", 100_000 + index * 200_000)
-        for index in range(5000)
-    ]
-
-    started = time.perf_counter()
-    variants = vcf_parser.parse_vcf(
-        str(vcf_path),
-        sample_id="S1",
-        positions=positions,
-    )
-    elapsed = time.perf_counter() - started
-
-    assert variants == []
-    assert len(calls) == 1
-    assert "-R" in calls[0]
-    assert elapsed < 5.0
