@@ -2,11 +2,14 @@ from logging.config import fileConfig
 from app.core.database.base import Base
 from app.modules.patient.model import Patient
 from app.modules.wes_analysis.model import WESReport
+from app.modules.wes_analysis.prs.models import PRSScore
 from app.modules.facial_phenotype.model import Phenotype
 from app.modules.lifestyle.model import Lifestyle
 from app.modules.family_pedigree.model import FamilyHistory
-from app.modules.report.model import AIReport
 from app.modules.doctor.model import Doctor
+# Keep AIReport registered with Alembic metadata so autogenerate
+# does not propose dropping the existing ai_reports table.
+from app.modules.report.model import AIReport  # noqa: F401
 
 
 from sqlalchemy import engine_from_config
