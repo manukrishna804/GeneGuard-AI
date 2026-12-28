@@ -93,7 +93,11 @@ def match_variants(
         matched_by = None
         status = "NOT_FOUND"
 
-        if match_type == "position":
+        if pgs_variant.get("unmapped"):
+
+            status = "UNMAPPED"
+
+        elif match_type == "position":
 
             if pgs_chrom and pgs_pos is not None:
                 patient_variant = lookup_position(

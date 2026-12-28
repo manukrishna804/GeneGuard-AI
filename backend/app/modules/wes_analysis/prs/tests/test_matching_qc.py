@@ -290,6 +290,10 @@ def test_build_mismatch_blocks_scoring(tmp_path, monkeypatch):
     assert result["status"] == "BUILD_MISMATCH"
     assert result["build_status"] == "MISMATCH"
     assert result["prs"] is None
+    assert result["score_100"] is None
+    assert result["score_100_status"] == "NO_VALID_REFERENCE"
+    assert result["score_100_reference"] is None
+    assert "raw prs" in result["score_100_message"].lower()
     assert "GRCh38" in result["message"]
     assert "GRCh37" in result["message"]
 
@@ -361,6 +365,67 @@ def test_insufficient_coverage_returns_null_prs_and_score(
     assert result["qc"]["n_scored"] == 0
     assert result["prs"] is None
     assert result["score_100"] is None
+    assert result["score_100_status"] == "NO_VALID_REFERENCE"
+    assert result["score_100_reference"] is None
+    assert "not saved" in result["message"].lower()
+    assert "earlier saved result" in result["message"].lower()
+
+
+def test_zero_overlap_returns_insufficient_coverage_not_error(
+    tmp_path,
+    monkeypatch,
+):
+    import app.modules.wes_analysis.prs.prs_pipeline as pipeline
+
+    vcf_path = tmp_path / "grch38.vcf"
+    vcf_path.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##reference=GRCh38\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n"
+        "1\t9999\trsOTHER\tA\tG\t.\tPASS\t.\tGT\t0/1\n",
+        encoding="utf-8",
+    )
+
+    pgs_variant = {
+        "rsid": "rsTEST",
+        "chrom": "1",
+        "pos": 100,
+        "effect_allele": "G",
+        "other_allele": "A",
+        "beta": 1.0,
+    }
+
+    monkeypatch.setattr(
+        pipeline,
+        "get_prs_model",
+        lambda disease: {
+            "metadata": {
+                "pgs_id": "PGS_TEST",
+                "pgs_name": "test",
+                "genome_build": "GRCh38",
+            },
+            "variants": [pgs_variant],
+        },
+    )
+    monkeypatch.setattr(pipeline, "get_reference_data", lambda: {})
+
+    result = pipeline.run_prs_pipeline(
+        vcf_path=str(vcf_path),
+        pgs_path="unused.txt.gz",
+        disease="Type 2 diabetes",
+        sample_id="S1",
+        match_type="position",
+    )
+
+    assert result["status"] == "INSUFFICIENT_COVERAGE"
+    assert result["build_status"] == "MATCH"
+    assert result["prs"] is None
+    assert result["score_100"] is None
+    assert result["qc"]["status"] == "INSUFFICIENT_COVERAGE"
+    assert result["qc"]["n_matched"] == 0
+    assert result["qc"]["n_scored"] == 0
+    assert "no model variants were found" in result["message"].lower()
+    assert "insufficient coverage" in result["message"].lower()
     assert "not saved" in result["message"].lower()
     assert "earlier saved result" in result["message"].lower()
 
@@ -478,8 +543,8 @@ def test_multiallelic_scored_and_ref_effect_counts():
                 effect_allele="G",
                 other_allele="",
                 ref="A",
-                alt="C,G",
-                genotype="0/2",
+                alt="G,T",
+                genotype="0/1",
                 beta=1.5,
             )
         ),
@@ -571,6 +636,32 @@ def test_truncated_model_flag_and_published_count():
     assert qc["model_truncated"] is True
     assert qc["published_variant_count"] == 100
     assert qc["n_total"] == 5
+
+
+def test_qc_zero_denominators_return_zero_rates():
+    qc_zero_total = calculate_prs_qc(
+        [],
+        total_model_variants=0,
+    )
+
+    assert qc_zero_total["n_total"] == 0
+    assert qc_zero_total["n_matched"] == 0
+    assert qc_zero_total["coverage"] == 0.0
+    assert qc_zero_total["alignment_rate"] == 0.0
+    assert qc_zero_total["weight_fraction"] == 0.0
+    assert qc_zero_total["status"] == "INSUFFICIENT_COVERAGE"
+
+    qc_zero_matched = calculate_prs_qc(
+        [],
+        total_model_variants=5,
+    )
+
+    assert qc_zero_matched["n_total"] == 5
+    assert qc_zero_matched["n_matched"] == 0
+    assert qc_zero_matched["coverage"] == 0.0
+    assert qc_zero_matched["alignment_rate"] == 0.0
+    assert qc_zero_matched["weight_fraction"] == 0.0
+    assert qc_zero_matched["status"] == "INSUFFICIENT_COVERAGE"
 
 
 def test_dev_limit_environment_variable(monkeypatch):

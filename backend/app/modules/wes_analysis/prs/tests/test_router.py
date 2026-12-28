@@ -56,7 +56,12 @@ def _base_result(
     *,
     prs,
     score_100,
-    score_100_reference="synthetic",
+    score_100_status="NO_VALID_REFERENCE",
+    score_100_reference=None,
+    score_100_message=(
+        "Only the raw PRS is available; no validated percentile score "
+        "exists yet."
+    ),
     qc=None,
 ):
     return {
@@ -70,8 +75,9 @@ def _base_result(
         "warning": None,
         "prs": prs,
         "score_100": score_100,
-        "score_100_status": "DEVELOPMENT_ONLY",
+        "score_100_status": score_100_status,
         "score_100_reference": score_100_reference,
+        "score_100_message": score_100_message,
         "qc": qc,
         "status": status,
     }
@@ -247,7 +253,7 @@ def test_calculated_with_null_score_is_saved(
     assert row.raw_prs == pytest.approx(1.75)
     assert row.score_100 is None
     assert row.score_100_reference is None
-    assert row.score_100_status == "DEVELOPMENT_ONLY"
+    assert row.score_100_status == "NO_VALID_REFERENCE"
 
 
 def test_normal_calculated_result_is_saved(
@@ -260,6 +266,12 @@ def test_normal_calculated_result_is_saved(
         "CALCULATED",
         prs=2.5,
         score_100=88.5,
+        score_100_status="REFERENCE_PANEL",
+        score_100_reference="REFERENCE_PANEL",
+        score_100_message=(
+            "Score 100 is a percentile calculated against a validated "
+            "reference panel."
+        ),
         qc={"status": "CALCULATED"},
     )
     _configure_pipeline(
@@ -280,8 +292,8 @@ def test_normal_calculated_result_is_saved(
     assert row.disease == "Type 2 diabetes"
     assert row.raw_prs == pytest.approx(2.5)
     assert row.score_100 == pytest.approx(88.5)
-    assert row.score_100_status == "DEVELOPMENT_ONLY"
-    assert row.score_100_reference == "synthetic"
+    assert row.score_100_status == "REFERENCE_PANEL"
+    assert row.score_100_reference == "REFERENCE_PANEL"
 
 
 def test_mixed_request_skips_one_disease_and_commits_saved_one(
@@ -306,6 +318,12 @@ def test_mixed_request_skips_one_disease_and_commits_saved_one(
         "PARTIAL_COVERAGE",
         prs=0.4,
         score_100=12.3,
+        score_100_status="REFERENCE_PANEL",
+        score_100_reference="REFERENCE_PANEL",
+        score_100_message=(
+            "Score 100 is a percentile calculated against a validated "
+            "reference panel."
+        ),
         qc={"status": "PARTIAL_COVERAGE"},
     )
     _configure_pipeline(

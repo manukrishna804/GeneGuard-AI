@@ -2,7 +2,12 @@ from typing import Dict, List, Optional
 import json
 from pathlib import Path
 
-from .prs_score import prs_to_score_100
+from .prs_score import (
+    SCORE_100_NO_VALID_REFERENCE_MESSAGE,
+    SCORE_100_STATUS_NO_VALID_REFERENCE,
+    prs_to_score_100,
+    resolve_reference_distribution,
+)
 from .vcf_parser import (
     detect_vcf_build,
     normalize_genome_build,
@@ -19,6 +24,9 @@ from .prs_calculator import calculate_prs
 from .prs_qc import calculate_prs_qc
 
 
+# reference_scores.json is a SYNTHETIC placeholder distribution and is
+# NOT used for score_100. Only reference entries explicitly marked with
+# provenance "REFERENCE_PANEL" may produce a numeric score_100.
 REFERENCE_PATH = Path(
     "app/modules/wes_analysis/prs/data/reference_scores.json"
 )
@@ -136,14 +144,51 @@ def run_prs_pipeline(
             "after filtering."
         )
 
+    metadata = pgs_result.get("metadata", {})
+
+    coordinate_source = pgs_result.get("coordinate_source")
+    if coordinate_source not in {"harmonized", "original"}:
+        coordinate_source = (
+            "harmonized"
+            if "HmPOS_build" in metadata
+            else "original"
+        )
+
+    if "effective_model_build" in pgs_result:
+        raw_effective_build = pgs_result.get("effective_model_build")
+    else:
+        raw_effective_build = (
+            metadata.get("HmPOS_build")
+            if coordinate_source == "harmonized"
+            else metadata.get("genome_build")
+        )
+
+    effective_model_build = normalize_genome_build(
+        raw_effective_build
+    )
+    original_pgs_build = normalize_genome_build(
+        metadata.get("genome_build")
+    )
+
+    unmapped_variants = sum(
+        1
+        for variant in pgs_variants
+        if variant.get("unmapped")
+        or (
+            coordinate_source == "harmonized"
+            and (
+                not str(variant.get("chrom") or "").strip()
+                or variant.get("pos") is None
+            )
+        )
+    )
+
     # --------------------------------------------------
     # 4. Genome build check
     # --------------------------------------------------
 
     vcf_build = detect_vcf_build(vcf_path)
-    pgs_build = normalize_genome_build(
-        pgs_result["metadata"].get("genome_build")
-    )
+    pgs_build = effective_model_build
 
     warning = None
     build_status = "UNKNOWN"
@@ -165,22 +210,24 @@ def run_prs_pipeline(
 
             return {
                 "disease": disease,
-                "pgs_id": pgs_result["metadata"].get("pgs_id"),
-                "model_name": pgs_result["metadata"].get(
+                "pgs_id": metadata.get("pgs_id"),
+                "model_name": metadata.get(
                     "pgs_name"
                 ),
-                "genome_build": pgs_result[
-                    "metadata"
-                ].get("genome_build"),
+                "genome_build": metadata.get("genome_build"),
                 "vcf_genome_build": vcf_build,
-                "pgs_genome_build": pgs_build,
+                "pgs_genome_build": original_pgs_build,
+                "effective_model_build": effective_model_build,
+                "coordinate_source": coordinate_source,
+                "unmapped_variants": unmapped_variants,
                 "build_status": "MISMATCH",
                 "warning": warning_message,
                 "message": message,
                 "prs": None,
                 "score_100": None,
-                "score_100_status": "DEVELOPMENT_ONLY",
-                "score_100_reference": "synthetic",
+                "score_100_status": SCORE_100_STATUS_NO_VALID_REFERENCE,
+                "score_100_reference": None,
+                "score_100_message": SCORE_100_NO_VALID_REFERENCE_MESSAGE,
                 "excluded_ambiguous": 0,
                 "excluded_missing_gt": 0,
                 "excluded_unsupported": 0,
@@ -207,12 +254,9 @@ def run_prs_pipeline(
             )
 
         if not pgs_build:
-            raw_pgs_build = pgs_result[
-                "metadata"
-            ].get("genome_build")
             missing_build_info.append(
                 "PGS genome build is unknown "
-                f"({raw_pgs_build or 'not provided'})"
+                f"({raw_effective_build or 'not provided'})"
             )
 
         warning = (
@@ -294,19 +338,6 @@ def run_prs_pipeline(
         for match in matches
     ]
 
-    matched_count = sum(
-        1
-        for match in aligned_matches
-        if match.get("status") == "MATCHED"
-    )
-
-    if matched_count == 0:
-
-        raise ValueError(
-            f"No variants from {disease} PRS model "
-            "were found in the uploaded VCF."
-        )
-
     rsid_only_matches = sum(
         1
         for match in aligned_matches
@@ -347,19 +378,38 @@ def run_prs_pipeline(
     if status == "INSUFFICIENT_COVERAGE":
         prs_value = None
         score_100 = None
-        message = (
-            f"PRS could not be calculated for {disease} because none of the "
-            "matched model variants had a valid, scoreable genotype "
-            "(insufficient coverage). This result was not saved; any earlier "
-            "saved result for this patient and disease is unchanged."
-        )
+        score_100_status = SCORE_100_STATUS_NO_VALID_REFERENCE
+        score_100_reference = None
+        score_100_message = SCORE_100_NO_VALID_REFERENCE_MESSAGE
+        if qc_result["n_matched"] == 0:
+            message = (
+                f"PRS could not be calculated for {disease} because no "
+                "model variants were found in the uploaded VCF "
+                "(insufficient coverage). This result was not saved; any "
+                "earlier saved result for this patient and disease is "
+                "unchanged."
+            )
+        else:
+            message = (
+                f"PRS could not be calculated for {disease} because none of "
+                "the matched model variants had a valid, scoreable genotype "
+                "(insufficient coverage). This result was not saved; any "
+                "earlier saved result for this patient and disease is "
+                "unchanged."
+            )
     else:
         prs_value = prs_result["prs"]
         reference_data = get_reference_data()
-        reference_scores = reference_data.get(disease)
+        reference_entry = reference_data.get(disease)
+        (
+            reference_scores,
+            score_100_status,
+            score_100_reference,
+            score_100_message,
+        ) = resolve_reference_distribution(reference_entry)
         score_100 = None
 
-        if reference_scores:
+        if reference_scores is not None and prs_value is not None:
             score_100 = prs_to_score_100(
                 prs_value,
                 reference_scores,
@@ -371,19 +421,21 @@ def run_prs_pipeline(
 
     result = {
         "disease": disease,
-        "pgs_id": pgs_result["metadata"].get("pgs_id"),
-        "model_name": pgs_result["metadata"].get("pgs_name"),
-        "genome_build": pgs_result[
-            "metadata"
-        ].get("genome_build"),
+        "pgs_id": metadata.get("pgs_id"),
+        "model_name": metadata.get("pgs_name"),
+        "genome_build": metadata.get("genome_build"),
         "vcf_genome_build": vcf_build,
-        "pgs_genome_build": pgs_build,
+        "pgs_genome_build": original_pgs_build,
+        "effective_model_build": effective_model_build,
+        "coordinate_source": coordinate_source,
+        "unmapped_variants": unmapped_variants,
         "build_status": build_status,
         "warning": warning,
         "prs": prs_value,
         "score_100": score_100,
-        "score_100_status": "DEVELOPMENT_ONLY",
-        "score_100_reference": "synthetic",
+        "score_100_status": score_100_status,
+        "score_100_reference": score_100_reference,
+        "score_100_message": score_100_message,
         "excluded_ambiguous": prs_result["excluded_ambiguous"],
         "excluded_missing_gt": prs_result["excluded_missing_gt"],
         "excluded_unsupported": prs_result["excluded_unsupported"],

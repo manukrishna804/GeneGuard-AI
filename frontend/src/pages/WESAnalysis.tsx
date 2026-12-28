@@ -1,4 +1,7 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
+import PRSSection from '../components/prs/PRSSection';
+import { calculatePrsRequest } from '../components/prs/prsApi';
+import type { PRSResponse } from '../components/prs/prsTypes';
 
 // ─── Types (matching real pipeline output shape) ──────────────────────────────
 
@@ -461,6 +464,14 @@ export default function WESAnalysis() {
   // Results state
   const [response, setResponse] = useState<AnalysisResponse | null>(null);
 
+  // PRS state (independent of the WES PDF flow)
+  const [prsVcf, setPrsVcf] = useState<File | null>(null);
+  const [prsLoading, setPrsLoading] = useState(false);
+  const [prsError, setPrsError] = useState<string | null>(null);
+  const [prsResponse, setPrsResponse] = useState<PRSResponse | null>(null);
+  const prsAbortRef = useRef<AbortController | null>(null);
+  const prsRequestTokenRef = useRef(0);
+
   // ── Load patients on mount ────────────────────────────────────────────────
   useEffect(() => {
     const load = async () => {
@@ -588,6 +599,80 @@ export default function WESAnalysis() {
     setAnalysisError(null);
     setPageState('upload');
   };
+
+  // ── PRS calculation ───────────────────────────────────────────────────────
+  const handlePrsVcfChange = (nextFile: File | null) => {
+    setPrsVcf(nextFile);
+    if (nextFile) setPrsError(null);
+  };
+
+  const handleCalculatePrs = async () => {
+    if (!selectedPatientId) {
+      setPrsError('Select a patient first.');
+      return;
+    }
+    if (!prsVcf) {
+      setPrsError('Select a compressed VCF (.vcf.gz) first.');
+      return;
+    }
+
+    setPrsError(null);
+    setPrsLoading(true);
+
+    const requestToken = prsRequestTokenRef.current + 1;
+    prsRequestTokenRef.current = requestToken;
+
+    const controller = new AbortController();
+    prsAbortRef.current = controller;
+    const timer = setTimeout(() => controller.abort(), 3 * 60 * 1000); // 3 min
+
+    try {
+      const data = await calculatePrsRequest({
+        patientId: selectedPatientId,
+        vcf: prsVcf,
+        signal: controller.signal,
+      });
+
+      if (requestToken !== prsRequestTokenRef.current) return;
+      setPrsResponse(data);
+    } catch (err: unknown) {
+      if (requestToken !== prsRequestTokenRef.current) return;
+      if (err instanceof Error && err.name === 'AbortError') {
+        setPrsError('PRS request timed out after 3 minutes. The backend may still be processing — check server logs.');
+      } else {
+        setPrsError(err instanceof Error ? err.message : 'Network error — could not reach the backend.');
+      }
+    } finally {
+      clearTimeout(timer);
+      if (requestToken === prsRequestTokenRef.current) {
+        prsAbortRef.current = null;
+        setPrsLoading(false);
+      }
+    }
+  };
+
+  const handleClearPrs = () => {
+    prsRequestTokenRef.current += 1;
+    prsAbortRef.current?.abort();
+    prsAbortRef.current = null;
+    setPrsVcf(null);
+    setPrsError(null);
+    setPrsResponse(null);
+    setPrsLoading(false);
+  };
+
+  const prsSection = (
+    <PRSSection
+      patientId={selectedPatientId}
+      selectedVcf={prsVcf}
+      onVcfChange={handlePrsVcfChange}
+      loading={prsLoading}
+      error={prsError}
+      result={prsResponse}
+      onCalculate={handleCalculatePrs}
+      onClear={handleClearPrs}
+    />
+  );
 
   // ─── Upload state ─────────────────────────────────────────────────────────
   if (pageState === 'upload') {
@@ -768,6 +853,8 @@ export default function WESAnalysis() {
             </p>
           )}
         </div>
+
+        {prsSection}
       </div>
     );
   }
@@ -807,6 +894,8 @@ export default function WESAnalysis() {
             Cancel
           </button>
         </div>
+
+        {prsSection}
       </div>
     );
   }
@@ -889,6 +978,8 @@ export default function WESAnalysis() {
           <p className="text-sm text-gray-500">The PDF was processed but no variant patterns (cDNA or CNV notation) were detected. Check that the report follows the expected format.</p>
         </div>
       )}
+
+      {prsSection}
     </div>
   );
 }

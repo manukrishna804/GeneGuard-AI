@@ -2,6 +2,8 @@ from pathlib import Path
 from typing import Dict, List, Optional
 import gzip
 
+from .vcf_parser import normalize_genome_build
+
 
 def _open_text_file(path: Path):
     """
@@ -25,6 +27,18 @@ def _open_text_file(path: Path):
     )
 
 
+def _field(record: Dict[str, str], key: str) -> str:
+    value = record.get(key, "")
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _parse_position(value: str) -> Optional[int]:
+    text = str(value or "").strip()
+    return int(text) if text.isdigit() else None
+
+
 def load_pgs_model(
     pgs_path: str,
     max_variants: Optional[int] = None,
@@ -46,6 +60,7 @@ def load_pgs_model(
 
     metadata = {}
     variants = []
+    unmapped_variants = 0
 
     if chromosomes is not None:
         chromosomes = {str(chrom) for chrom in chromosomes}
@@ -53,20 +68,26 @@ def load_pgs_model(
     with _open_text_file(path) as file:
 
         header = None
+        delimiter = None
+        has_hmpos_build = False
+        coordinate_source = "original"
+        effective_model_build = None
 
         for line in file:
 
-            line = line.strip()
+            line = line.rstrip("\r\n")
 
-            if not line:
+            if not line.strip():
                 continue
 
             # Metadata
             if line.startswith("#"):
 
-                if "=" in line:
+                metadata_line = line.strip()
 
-                    key, value = line.lstrip("#").split(
+                if "=" in metadata_line:
+
+                    key, value = metadata_line.lstrip("#").split(
                         "=",
                         1,
                     )
@@ -76,14 +97,41 @@ def load_pgs_model(
                 continue
 
             # Scoring header
-                        # Scoring header
             if header is None:
-                header = line.split()
+                delimiter = "\t" if "\t" in line else None
+                if delimiter:
+                    header = [
+                        column.strip()
+                        for column in line.split(delimiter)
+                    ]
+                else:
+                    header = line.split()
+
+                # Harmonized files must use hm_chr/hm_pos only.
+                # Original files continue to use chr_name/chr_position.
+                has_hmpos_build = "HmPOS_build" in metadata
+                coordinate_source = (
+                    "harmonized" if has_hmpos_build else "original"
+                )
+                effective_build_value = (
+                    metadata.get("HmPOS_build")
+                    if has_hmpos_build
+                    else metadata.get("genome_build")
+                )
+                effective_model_build = normalize_genome_build(
+                    effective_build_value
+                )
                 continue
 
-            values = line.split()
+            if delimiter:
+                values = [
+                    value.strip()
+                    for value in line.split(delimiter)
+                ]
+            else:
+                values = line.split()
 
-            # Some PGS files, such as CAD PGS000019,
+            # Some PGS files, such as legacy CAD PGS000019 files,
             # omit chr_position while keeping the column in the header.
             if len(header) == 6 and len(values) == 5:
                 values = [
@@ -97,7 +145,12 @@ def load_pgs_model(
 
             record = dict(zip(header, values))
 
-            chrom = str(record.get("chr_name", "")).strip()
+            if has_hmpos_build:
+                chrom = _field(record, "hm_chr")
+                pos_value = _field(record, "hm_pos")
+            else:
+                chrom = _field(record, "chr_name")
+                pos_value = _field(record, "chr_position")
 
             # Chromosome filter
             if (
@@ -106,22 +159,37 @@ def load_pgs_model(
             ):
                 continue
 
-            pos_value = record.get("chr_position", "").strip()
+            pos = _parse_position(pos_value)
+            unmapped = has_hmpos_build and (
+                not chrom or pos is None
+            )
+
+            rsid = _field(record, "rsID")
+            if not rsid:
+                rsid = _field(record, "hm_rsID")
 
             variants.append(
                 {
-                    "rsid": record.get("rsID", "").strip(),
+                    "rsid": rsid,
                     "chrom": chrom,
-                    "pos": (
-                        int(pos_value)
-                        if pos_value.isdigit()
-                        else None
+                    "pos": pos,
+                    "effect_allele": _field(
+                        record,
+                        "effect_allele",
                     ),
-                    "effect_allele": record["effect_allele"].strip(),
-                    "other_allele": record.get("other_allele", "").strip(),
-                    "beta": float(record["effect_weight"]),
+                    "other_allele": _field(
+                        record,
+                        "other_allele",
+                    ),
+                    "beta": float(
+                        _field(record, "effect_weight")
+                    ),
+                    "unmapped": unmapped,
                 }
             )
+
+            if unmapped:
+                unmapped_variants += 1
 
             if (
                 max_variants is not None
@@ -141,6 +209,9 @@ def load_pgs_model(
                 )
                 else "position"
             ),
+            "coordinate_source": coordinate_source,
+            "effective_model_build": effective_model_build,
+            "unmapped_variants": unmapped_variants,
         }
 
 

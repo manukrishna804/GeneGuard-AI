@@ -14,6 +14,7 @@ def calculate_prs_qc(
 
     n_matched = 0
     n_scored = 0
+    unmapped_variants = 0
     total_abs_weight = 0.0
     scored_abs_weight = 0.0
 
@@ -21,6 +22,9 @@ def calculate_prs_qc(
 
         beta = float(match.get("beta") or 0.0)
         total_abs_weight += abs(beta)
+
+        if match.get("status") == "UNMAPPED":
+            unmapped_variants += 1
 
         if match.get("status") != "MATCHED":
             continue
@@ -74,6 +78,7 @@ def calculate_prs_qc(
         "n_total": n_total,
         "n_matched": n_matched,
         "n_scored": n_scored,
+        "unmapped_variants": unmapped_variants,
         "weight_fraction": weight_fraction,
         "model_truncated": bool(model_truncated),
         "published_variant_count": published_variant_count,

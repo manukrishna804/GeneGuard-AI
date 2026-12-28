@@ -227,47 +227,175 @@ def test_indels_and_non_acgt_effect_alleles_are_unsupported(
     assert result["excluded_unsupported"] == 1
 
 
+@pytest.mark.parametrize(
+    "effect,other,ref,alt",
+    [
+        ("C", "CAAA", "C", "CAAA"),
+        ("T", "TC", "TC", "T"),
+        ("G", "GA", "GA", "G"),
+    ],
+)
+def test_single_base_effect_with_non_acgt_other_allele_is_unsupported(
+    effect: str,
+    other: str,
+    ref: str,
+    alt: str,
+):
+    result, aligned = _score([
+        _make_match(
+            effect_allele=effect,
+            other_allele=other,
+            ref=ref,
+            alt=alt,
+            genotype="0/1",
+            beta=2.0,
+        ),
+    ])
+
+    assert aligned[0]["alignment_status"] == "UNSUPPORTED"
+    assert result["prs"] == 0.0
+    assert result["contributions"] == []
+    assert result["excluded_unsupported"] == 1
+
+
 def test_multiallelic_site_uses_effect_allele_index():
-    # ALT=C,G: C is index 1, G is index 2.
+    # ALT=T,G with REF=A: effect G is index 2; complement C is absent.
     # 0/2 with effect G -> dosage 1; 1 * 1.5 = 1.5
+    # ALT=C,T with REF=A: effect C is index 1; complement G is absent.
     # 1/1 with effect C -> dosage 2; 2 * 2.0 = 4.0
-    # effect T is not present in ALT -> ALLELE_MISMATCH, score 0
     # total = 5.5
     result, aligned = _score([
         _make_match(
             effect_allele="G",
             ref="A",
-            alt="C,G",
+            alt="T,G",
             genotype="0/2",
             beta=1.5,
         ),
         _make_match(
             effect_allele="C",
             ref="A",
-            alt="C,G",
+            alt="C,T",
             genotype="1/1",
             beta=2.0,
-        ),
-        _make_match(
-            effect_allele="T",
-            ref="A",
-            alt="C,G",
-            genotype="0/1",
-            beta=1.0,
         ),
     ])
 
     assert [m["alignment_status"] for m in aligned] == [
         "ALIGNED",
         "ALIGNED",
-        "ALLELE_MISMATCH",
     ]
-    assert [m["effect_allele_index"] for m in aligned] == [2, 1, None]
+    assert [m["effect_allele_index"] for m in aligned] == [2, 1]
     assert result["prs"] == pytest.approx(5.5)
     assert [c["dosage"] for c in result["contributions"]] == [1, 2]
     assert result["excluded_ambiguous"] == 0
     assert result["excluded_missing_gt"] == 0
     assert result["excluded_unsupported"] == 0
+
+
+@pytest.mark.parametrize(
+    "effect,ref,alt",
+    [
+        ("A", "T", "A,G"),  # complement T is in REF
+        ("G", "A", "C,T"),  # complement C is in ALT
+    ],
+)
+def test_multiallelic_empty_other_with_complement_is_ambiguous(
+    effect: str,
+    ref: str,
+    alt: str,
+):
+    result, aligned = _score([
+        _make_match(
+            effect_allele=effect,
+            other_allele="",
+            ref=ref,
+            alt=alt,
+            genotype="0/1",
+            beta=2.0,
+        ),
+    ])
+
+    assert aligned[0]["alignment_status"] == "AMBIGUOUS"
+    assert result["prs"] == 0.0
+    assert result["contributions"] == []
+    assert result["excluded_ambiguous"] == 1
+
+
+def test_multiallelic_empty_other_without_complement_is_aligned():
+    result, aligned = _score([
+        _make_match(
+            effect_allele="A",
+            other_allele="",
+            ref="C",
+            alt="A,G",
+            genotype="0/1",
+            beta=2.0,
+        ),
+    ])
+
+    assert aligned[0]["alignment_status"] == "ALIGNED"
+    assert aligned[0]["effect_allele_index"] == 1
+    assert result["prs"] == pytest.approx(2.0)
+    assert result["excluded_ambiguous"] == 0
+    assert result["scored_multiallelic"] == 1
+
+
+def test_biallelic_empty_other_behavior_unchanged():
+    result, aligned = _score([
+        _make_match(
+            effect_allele="A",
+            other_allele="",
+            ref="T",
+            alt="A",
+            genotype="0/1",
+            beta=2.0,
+        ),
+        _make_match(
+            effect_allele="A",
+            other_allele="",
+            ref="C",
+            alt="A",
+            genotype="0/1",
+            beta=2.0,
+        ),
+        _make_match(
+            effect_allele="A",
+            other_allele="",
+            ref="A",
+            alt="C",
+            genotype="0/1",
+            beta=2.0,
+        ),
+    ])
+
+    assert [m["alignment_status"] for m in aligned] == [
+        "AMBIGUOUS",
+        "ALIGNED",
+        "REVERSED",
+    ]
+    assert result["prs"] == pytest.approx(4.0)
+    assert result["excluded_ambiguous"] == 1
+
+
+def test_multiallelic_with_provided_other_allele_is_unchanged():
+    # other_allele G is used for ambiguity checking; VCF REF T is ignored
+    # for this purpose because the model provided other_allele.
+    result, aligned = _score([
+        _make_match(
+            effect_allele="A",
+            other_allele="G",
+            ref="T",
+            alt="A,G",
+            genotype="0/1",
+            beta=2.0,
+        ),
+    ])
+
+    assert aligned[0]["alignment_status"] == "ALIGNED"
+    assert aligned[0]["effect_allele_index"] == 1
+    assert result["prs"] == pytest.approx(2.0)
+    assert result["excluded_ambiguous"] == 0
 
 
 def test_pipeline_exposes_exclusion_counts(monkeypatch):

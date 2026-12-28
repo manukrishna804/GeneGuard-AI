@@ -285,7 +285,7 @@ async def calculate_prs(
                     existing_score.score_100_status = (
                         result.get(
                             "score_100_status",
-                            "DEVELOPMENT_ONLY",
+                            "NO_VALID_REFERENCE",
                         )
                     )
 
@@ -305,7 +305,7 @@ async def calculate_prs(
                             ),
                             score_100_status=result.get(
                                 "score_100_status",
-                                "DEVELOPMENT_ONLY",
+                                "NO_VALID_REFERENCE",
                             ),
                             score_100_reference=result.get(
                                 "score_100_reference"

@@ -9,6 +9,12 @@ _STRAND_AMBIGUOUS_PAIRS = {
     frozenset({"A", "T"}),
     frozenset({"C", "G"}),
 }
+_COMPLEMENT = {
+    "A": "T",
+    "T": "A",
+    "C": "G",
+    "G": "C",
+}
 
 
 def _is_strand_ambiguous(
@@ -46,7 +52,8 @@ def align_effect_allele(match: Dict) -> Dict:
     effect allele (0 = REF, 1.. = ALT index).
 
     Rules:
-    - Non-ACGT effect alleles (for example I/D indels) -> UNSUPPORTED.
+    - Non-ACGT effect or provided other alleles (for example I/D indels)
+      -> UNSUPPORTED.
     - A/T or C/G pairs -> AMBIGUOUS (strand cannot be inferred safely).
     - Biallelic ALT == effect -> ALIGNED (index 1).
     - Biallelic REF == effect -> REVERSED (index 0).
@@ -89,7 +96,7 @@ def align_effect_allele(match: Dict) -> Dict:
         match.get("other_allele", "")
     ).upper()
 
-    if effect not in _ACGT:
+    if effect not in _ACGT or (other and other not in _ACGT):
         return _align_result(
             match,
             "UNSUPPORTED",
@@ -106,7 +113,9 @@ def align_effect_allele(match: Dict) -> Dict:
     #
     # Use the PGS other_allele when provided. For biallelic
     # rsID-only models, infer the counterpart from REF/ALT.
-    # Multi-allelic ALTs are matched by explicit index below.
+    # For multi-allelic sites with no model other_allele, check
+    # whether the complement of the effect allele is present in
+    # REF or any ALT before matching by explicit index below.
     # --------------------------------------------------
 
     candidate_partners = []
@@ -119,6 +128,13 @@ def align_effect_allele(match: Dict) -> Dict:
             for allele in [ref, *alt_alleles]
             if allele and allele != effect
         )
+    elif effect in _COMPLEMENT:
+        complement = _COMPLEMENT[effect]
+        if ref == complement or complement in alt_alleles:
+            return _align_result(
+                match,
+                "AMBIGUOUS",
+            )
 
     if any(
         _is_strand_ambiguous(effect, partner)
