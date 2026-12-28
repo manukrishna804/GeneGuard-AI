@@ -2,6 +2,10 @@ from __future__ import annotations
 
 from typing import List, Tuple
 
+from .normalization import (
+    normalize_chromosome,
+    normalize_variant_coordinates,
+)
 from .schemas import GeneticVariant
 
 
@@ -10,9 +14,40 @@ def variant_key(
 ) -> Tuple[str, int | None, str | None, str | None]:
     """
     Create a normalized key used to compare variants between parents.
+
+    Chromosome prefixes (e.g. ``chr11`` vs ``11``) and non-reference-aligned
+    allele padding are normalized via normalize_variant_coordinates. If
+    normalization is not possible (e.g. missing or invalid fields), a fallback
+    tuple with a chromosome-normalized value is returned.
     """
+
+    if (
+        variant.chromosome
+        and variant.position is not None
+        and variant.reference
+        and variant.alternate
+    ):
+        normalized = normalize_variant_coordinates(
+            variant.chromosome,
+            variant.position,
+            variant.reference,
+            variant.alternate,
+        )
+        if normalized is not None:
+            return (
+                normalized.chromosome,
+                normalized.position,
+                normalized.reference,
+                normalized.alternate,
+            )
+
+    normalized_chromosome = (
+        normalize_chromosome(variant.chromosome)
+        if variant.chromosome
+        else ""
+    )
     return (
-        variant.chromosome or "",
+        normalized_chromosome or "",
         variant.position,
         variant.reference,
         variant.alternate,

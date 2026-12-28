@@ -15,6 +15,8 @@ def filter_risk_relevant_variants(
     variants: List[GeneticVariant],
 ) -> List[GeneticVariant]:
     """
+    Deprecated: use finding_builder.build_findings() instead.
+
     Return variants with classifications suitable for
     preliminary Mendelian risk calculation.
 

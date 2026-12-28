@@ -6,6 +6,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from .annotation_provider import AnnotationProvider
+from .normalization import normalize_chromosome
 from .schemas import GeneticVariant, VariantClassification
 
 
@@ -29,10 +30,10 @@ def build_variant_identifier(
     ):
         return None
 
-    chromosome = variant.chromosome
+    chromosome = normalize_chromosome(variant.chromosome)
 
-    if chromosome.lower().startswith("chr"):
-        chromosome = chromosome[3:]
+    if not chromosome:
+        return None
 
     return f"{chromosome}:{variant.position}:{variant.reference}:{variant.alternate}"
 

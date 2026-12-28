@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<JDBOR>
+<DisorderList>
+<Disorder id="1"><OrphaCode>990001</OrphaCode><Name>Demo recessive syndrome A</Name><TypeOfInheritanceList count="1"><TypeOfInheritance id="1"><Name>Autosomal recessive</Name></TypeOfInheritance></TypeOfInheritanceList></Disorder>
+<Disorder id="2"><OrphaCode>990002</OrphaCode><Name>Demo recessive syndrome B</Name><TypeOfInheritanceList count="1"><TypeOfInheritance id="1"><Name>Autosomal recessive</Name></TypeOfInheritance></TypeOfInheritanceList></Disorder>
+<Disorder id="3"><OrphaCode>990003</OrphaCode><Name>Demo recessive syndrome C</Name><TypeOfInheritanceList count="1"><TypeOfInheritance id="1"><Name>Autosomal recessive</Name></TypeOfInheritance></TypeOfInheritanceList></Disorder>
+<Disorder id="4"><OrphaCode>990004</OrphaCode><Name>Demo compound syndrome</Name><TypeOfInheritanceList count="1"><TypeOfInheritance id="1"><Name>Autosomal recessive</Name></TypeOfInheritance></TypeOfInheritanceList></Disorder>
+<Disorder id="5"><OrphaCode>990005</OrphaCode><Name>Demo dominant syndrome</Name><TypeOfInheritanceList count="1"><TypeOfInheritance id="1"><Name>Autosomal dominant</Name></TypeOfInheritance></TypeOfInheritanceList></Disorder>
+<Disorder id="6"><OrphaCode>990006</OrphaCode><Name>Demo X-linked syndrome</Name><TypeOfInheritanceList count="1"><TypeOfInheritance id="1"><Name>X-linked recessive</Name></TypeOfInheritance></TypeOfInheritanceList></Disorder>
+<Disorder id="7"><OrphaCode>990007</OrphaCode><Name>Demo VUS condition</Name><TypeOfInheritanceList count="1"><TypeOfInheritance id="1"><Name>Autosomal recessive</Name></TypeOfInheritance></TypeOfInheritanceList></Disorder>
+<Disorder id="8"><OrphaCode>990008</OrphaCode><Name>Demo recessive syndrome D</Name><TypeOfInheritanceList count="1"><TypeOfInheritance id="1"><Name>Autosomal recessive</Name></TypeOfInheritance></TypeOfInheritanceList></Disorder>
+<Disorder id="9"><OrphaCode>990009</OrphaCode><Name>Demo benign condition</Name><TypeOfInheritanceList count="1"><TypeOfInheritance id="1"><Name>Autosomal recessive</Name></TypeOfInheritance></TypeOfInheritanceList></Disorder>
+</DisorderList>
+</JDBOR>

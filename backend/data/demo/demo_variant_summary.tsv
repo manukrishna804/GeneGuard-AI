@@ -1,0 +1,11 @@
+#AlleleID	GeneSymbol	ClinicalSignificance	PhenotypeList	PhenotypeIDS	Assembly	Chromosome	PositionVCF	ReferenceAlleleVCF	AlternateAlleleVCF	VariationID	ReviewStatus	LastEvaluated
+1	DEMOAR1	Pathogenic	Demo recessive syndrome A	Orphanet:990001	GRCh38	7	5000001	G	A	900001	criteria provided, multiple submitters, no conflicts	2024-01-01
+2	DEMOAR2	Pathogenic	Demo recessive syndrome B	Orphanet:990002	GRCh38	11	6000001	C	T	900002	criteria provided, multiple submitters, no conflicts	2024-01-01
+3	DEMOAR3	Likely pathogenic	Demo recessive syndrome C	Orphanet:990003	GRCh38	12	7000001	A	G	900003	criteria provided, multiple submitters, no conflicts	2024-01-01
+4	DEMOCH1	Pathogenic	Demo compound syndrome	Orphanet:990004	GRCh38	9	8000001	T	C	900004	criteria provided, multiple submitters, no conflicts	2024-01-01
+5	DEMOCH1	Likely pathogenic	Demo compound syndrome	Orphanet:990004	GRCh38	9	8000501	G	T	900005	criteria provided, multiple submitters, no conflicts	2024-01-01
+6	DEMOAD1	Pathogenic	Demo dominant syndrome	Orphanet:990005	GRCh38	5	9000001	C	A	900006	criteria provided, multiple submitters, no conflicts	2024-01-01
+7	DEMOXL1	Pathogenic	Demo X-linked syndrome	Orphanet:990006	GRCh38	X	10000001	G	A	900007	criteria provided, multiple submitters, no conflicts	2024-01-01
+8	DEMOVUS1	Uncertain significance	Demo VUS condition	Orphanet:990007	GRCh38	6	11000001	A	C	900008	criteria provided, multiple submitters, no conflicts	2024-01-01
+9	DEMOBEN1	Benign	Demo benign condition	Orphanet:990009	GRCh38	8	12000001	G	T	900009	criteria provided, multiple submitters, no conflicts	2024-01-01
+10	DEMOAR4	Pathogenic	Demo recessive syndrome D	Orphanet:990008	GRCh38	2	22000003	T	G	900010	criteria provided, multiple submitters, no conflicts	2024-01-01
