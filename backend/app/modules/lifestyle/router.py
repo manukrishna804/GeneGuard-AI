@@ -29,8 +29,6 @@ class HypertensionInput(BaseModel):
     Sleep_Duration: float = Field(..., ge=0, le=24)
     BMI: float = Field(..., ge=5, le=80)
 
-    BP_History: Literal["Hypertension", "Normal", "Prehypertension"]
-    Medication: Literal["ACE Inhibitor", "Beta Blocker", "Diuretic", "None", "Other"]
     Family_History: Literal["No", "Yes"]
     Exercise_Level: Literal["High", "Low", "Moderate"]
     Smoking_Status: Literal["Non-Smoker", "Smoker"]

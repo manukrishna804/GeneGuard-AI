@@ -126,8 +126,6 @@ export default function ComplexDiseaseRisk() {
     Stress_Score: 6,
     Sleep_Duration: 6.5,
     BMI: 26.4,
-    BP_History: 'Prehypertension',
-    Medication: 'None',
     Family_History: 'Yes',
     Exercise_Level: 'Moderate',
     Smoking_Status: 'Non-Smoker',
@@ -1237,8 +1235,6 @@ export default function ComplexDiseaseRisk() {
                     Stress_Score: 8,
                     Sleep_Duration: 5.0,
                     BMI: 30.5,
-                    BP_History: 'Hypertension',
-                    Medication: 'ACE Inhibitor',
                     Family_History: 'Yes',
                     Exercise_Level: 'Low',
                     Smoking_Status: 'Smoker',
@@ -1345,36 +1341,6 @@ export default function ComplexDiseaseRisk() {
                     className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-500 focus:outline-none"
                     required
                   />
-                </div>
-
-                {/* BP History */}
-                <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">BP History</label>
-                  <select
-                    value={hypertensionData.BP_History}
-                    onChange={(e) => setHypertensionData({ ...hypertensionData, BP_History: e.target.value })}
-                    className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-500 focus:outline-none"
-                  >
-                    <option value="Normal">Normal</option>
-                    <option value="Prehypertension">Prehypertension</option>
-                    <option value="Hypertension">Hypertension</option>
-                  </select>
-                </div>
-
-                {/* Medication */}
-                <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">Medication</label>
-                  <select
-                    value={hypertensionData.Medication}
-                    onChange={(e) => setHypertensionData({ ...hypertensionData, Medication: e.target.value })}
-                    className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-500 focus:outline-none"
-                  >
-                    <option value="None">None</option>
-                    <option value="ACE Inhibitor">ACE Inhibitor</option>
-                    <option value="Beta Blocker">Beta Blocker</option>
-                    <option value="Diuretic">Diuretic</option>
-                    <option value="Other">Other</option>
-                  </select>
                 </div>
 
                 {/* Family History */}
