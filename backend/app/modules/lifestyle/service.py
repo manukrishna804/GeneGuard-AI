@@ -82,15 +82,16 @@ def predict_stroke(data: dict):
 
     input_data = pd.DataFrame([data])
 
-    prediction = stroke_model.predict(input_data)[0]
-
     probability = stroke_model.predict_proba(
         input_data
     )[0][1]
 
-    if probability < 0.33:
+    # Project screening cut-offs chosen by cross-validation on the training split, not clinical standards.
+    prediction = 1 if probability >= 0.05 else 0
+
+    if probability < 0.05:
         risk_level = "Low"
-    elif probability < 0.66:
+    elif probability < 0.15:
         risk_level = "Moderate"
     else:
         risk_level = "High"

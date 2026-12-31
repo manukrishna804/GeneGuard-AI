@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 
 // --- Types ---
@@ -10,6 +10,61 @@ interface PredictionResponse {
   risk_probability: number;
   risk_level: 'Low' | 'Moderate' | 'High';
 }
+
+interface CkdFactor {
+  feature: string;
+  value: number;
+  reference_value: number;
+  impact: number;
+}
+
+interface CkdExplanationResponse {
+  risk_probability: number;
+  factors: CkdFactor[];
+}
+
+interface CkdInputPayload {
+  Bp: number;
+  Sg: number;
+  Al: number;
+  Su: number;
+  Rbc: number;
+  Bu: number;
+  Sc: number;
+  Sod: number;
+  Pot: number;
+  Hemo: number;
+  Wbcc: number;
+  Rbcc: number;
+  Htn: number;
+}
+
+type CkdWhatIfValues = Pick<
+  CkdInputPayload,
+  'Bp' | 'Sc' | 'Bu' | 'Al' | 'Hemo' | 'Htn'
+>;
+
+interface CkdWhatIfState {
+  originalInputs: CkdInputPayload;
+  originalValues: CkdWhatIfValues;
+  values: CkdWhatIfValues;
+}
+
+const CKD_FEATURE_LABELS: Record<string, string> = {
+  Bp: 'Blood Pressure',
+  Sg: 'Specific Gravity',
+  Al: 'Albumin',
+  Su: 'Sugar',
+  Rbc: 'Red Blood Cells',
+  Bu: 'Blood Urea',
+  Sc: 'Serum Creatinine',
+  Sod: 'Sodium',
+  Pot: 'Potassium',
+  Hemo: 'Hemoglobin',
+  Wbcc: 'WBC Count',
+  Rbcc: 'RBC Count',
+  Htn: 'Hypertension Status',
+};
 
 interface OverallSummary {
   overall_risk: 'Low' | 'Moderate' | 'High' | 'None';
@@ -98,7 +153,7 @@ export default function ComplexDiseaseRisk() {
     Sg: 1.02,
     Al: 1,
     Su: 0,
-    Rbc: 0, // 0 = Normal, 1 = Abnormal
+    Rbc: 1, // 1 = Normal, 0 = Abnormal
     Bu: 36,
     Sc: 1.2,
     Sod: 138,
@@ -108,6 +163,131 @@ export default function ComplexDiseaseRisk() {
     Rbcc: 5.1,
     Htn: 0, // 0 = No, 1 = Yes
   });
+
+  // CKD explanation state
+  const [ckdFactors, setCkdFactors] = useState<CkdFactor[] | null>(null);
+  const [ckdExplainError, setCkdExplainError] = useState('');
+  const [ckdExplainLoading, setCkdExplainLoading] = useState(false);
+  const ckdExplainRequestId = useRef(0);
+
+  // CKD what-if state
+  const [ckdWhatIf, setCkdWhatIf] = useState<CkdWhatIfState | null>(null);
+  const [ckdWhatIfNewProbability, setCkdWhatIfNewProbability] = useState<number | null>(null);
+  const [ckdWhatIfLoading, setCkdWhatIfLoading] = useState(false);
+  const [ckdWhatIfError, setCkdWhatIfError] = useState('');
+  const ckdWhatIfRequestId = useRef(0);
+
+  const resetCkdExplanation = () => {
+    ckdExplainRequestId.current += 1;
+    setCkdFactors(null);
+    setCkdExplainError('');
+    setCkdExplainLoading(false);
+  };
+
+  const resetCkdWhatIf = () => {
+    ckdWhatIfRequestId.current += 1;
+    setCkdWhatIf(null);
+    setCkdWhatIfNewProbability(null);
+    setCkdWhatIfLoading(false);
+    setCkdWhatIfError('');
+  };
+
+  const updateCkdData = (next: typeof ckdData) => {
+    setCkdData(next);
+    resetCkdExplanation();
+    resetCkdWhatIf();
+  };
+
+  const updateCkdWhatIfValue = (
+    field: keyof CkdWhatIfValues,
+    value: number,
+  ) => {
+    ckdWhatIfRequestId.current += 1;
+    setCkdWhatIf((prev) =>
+      prev ? { ...prev, values: { ...prev.values, [field]: value } } : prev,
+    );
+    setCkdWhatIfNewProbability(null);
+    setCkdWhatIfLoading(false);
+    setCkdWhatIfError('');
+  };
+
+  const resetCkdWhatIfValues = () => {
+    ckdWhatIfRequestId.current += 1;
+    setCkdWhatIf((prev) =>
+      prev ? { ...prev, values: { ...prev.originalValues } } : prev,
+    );
+    setCkdWhatIfNewProbability(null);
+    setCkdWhatIfLoading(false);
+    setCkdWhatIfError('');
+  };
+
+  const fetchCkdExplanation = async (
+    payload: Record<string, unknown>,
+    requestId: number,
+  ) => {
+    if (ckdExplainRequestId.current !== requestId) return;
+    setCkdExplainLoading(true);
+    setCkdExplainError('');
+    try {
+      const response = await fetch('/api/v1/lifestyle/ckd/explain', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) {
+        throw new Error(`Explain request failed with status code ${response.status}.`);
+      }
+      const data: CkdExplanationResponse = await response.json();
+      if (ckdExplainRequestId.current !== requestId) return;
+      setCkdFactors(data.factors);
+    } catch {
+      if (ckdExplainRequestId.current !== requestId) return;
+      setCkdFactors(null);
+      setCkdExplainError('Could not load the factor explanation. The prediction above is still valid.');
+    } finally {
+      if (ckdExplainRequestId.current === requestId) {
+        setCkdExplainLoading(false);
+      }
+    }
+  };
+
+  const compareCkdWhatIf = async () => {
+    if (!ckdWhatIf) return;
+    const requestId = ++ckdWhatIfRequestId.current;
+    setCkdWhatIfLoading(true);
+    setCkdWhatIfError('');
+    setCkdWhatIfNewProbability(null);
+    try {
+      const response = await fetch('/api/v1/lifestyle/ckd', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          ...ckdWhatIf.originalInputs,
+          ...ckdWhatIf.values,
+        }),
+      });
+      if (!response.ok) {
+        throw new Error(`Compare request failed with status code ${response.status}.`);
+      }
+      const data: PredictionResponse = await response.json();
+      if (ckdWhatIfRequestId.current !== requestId) return;
+      setCkdWhatIfNewProbability(data.risk_probability);
+    } catch {
+      if (ckdWhatIfRequestId.current !== requestId) return;
+      setCkdWhatIfNewProbability(null);
+      setCkdWhatIfError('Could not compute comparison. Please check the values and try again.');
+    } finally {
+      if (ckdWhatIfRequestId.current === requestId) {
+        setCkdWhatIfLoading(false);
+      }
+    }
+  };
 
   // Apply Basics to all forms
   const applyBasicsToAll = () => {
@@ -136,6 +316,15 @@ export default function ComplexDiseaseRisk() {
     setLoading((prev) => ({ ...prev, [disease]: true }));
     setFieldErrors((prev) => ({ ...prev, [disease]: {} }));
     setGeneralErrors((prev) => ({ ...prev, [disease]: '' }));
+
+    if (disease === 'ckd') {
+      resetCkdExplanation();
+      resetCkdWhatIf();
+    }
+    const ckdExplainRequestIdForRun =
+      disease === 'ckd' ? ckdExplainRequestId.current : 0;
+    const ckdWhatIfRequestIdForRun =
+      disease === 'ckd' ? ckdWhatIfRequestId.current : 0;
 
     let endpoint = '';
     let payload: Record<string, unknown> = {};
@@ -222,6 +411,42 @@ export default function ComplexDiseaseRisk() {
       if (response.ok) {
         const data: PredictionResponse = await response.json();
         setResults((prev) => ({ ...prev, [disease]: data }));
+        if (disease === 'ckd') {
+          if (ckdWhatIfRequestId.current === ckdWhatIfRequestIdForRun) {
+            const originalInputs: CkdInputPayload = {
+              Bp: Number(payload.Bp),
+              Sg: Number(payload.Sg),
+              Al: Number(payload.Al),
+              Su: Number(payload.Su),
+              Rbc: Number(payload.Rbc),
+              Bu: Number(payload.Bu),
+              Sc: Number(payload.Sc),
+              Sod: Number(payload.Sod),
+              Pot: Number(payload.Pot),
+              Hemo: Number(payload.Hemo),
+              Wbcc: Number(payload.Wbcc),
+              Rbcc: Number(payload.Rbcc),
+              Htn: Number(payload.Htn),
+            };
+            const originalValues: CkdWhatIfValues = {
+              Bp: originalInputs.Bp,
+              Sc: originalInputs.Sc,
+              Bu: originalInputs.Bu,
+              Al: originalInputs.Al,
+              Hemo: originalInputs.Hemo,
+              Htn: originalInputs.Htn,
+            };
+            setCkdWhatIf({
+              originalInputs,
+              originalValues,
+              values: { ...originalValues },
+            });
+            setCkdWhatIfNewProbability(null);
+            setCkdWhatIfError('');
+            setCkdWhatIfLoading(false);
+          }
+          void fetchCkdExplanation(payload, ckdExplainRequestIdForRun);
+        }
       } else if (response.status === 422) {
         const errorData = await response.json();
         const errors: Record<string, string> = {};
@@ -287,6 +512,18 @@ export default function ComplexDiseaseRisk() {
   };
 
   const overallSummary = calculateOverall();
+
+  const topCkdFactors = ckdFactors
+    ? [...ckdFactors]
+        .filter((factor) => factor.impact !== 0)
+        .sort((a, b) => Math.abs(b.impact) - Math.abs(a.impact))
+        .slice(0, 5)
+    : [];
+
+  const formatCkdImpact = (impact: number) => {
+    const pp = impact * 100;
+    return `${pp > 0 ? '+' : ''}${pp.toFixed(2)} pp`;
+  };
 
   const getRiskBadge = (level: 'Low' | 'Moderate' | 'High') => {
     switch (level) {
@@ -1455,12 +1692,12 @@ export default function ComplexDiseaseRisk() {
               <button
                 type="button"
                 onClick={() =>
-                  setCkdData({
+                  updateCkdData({
                     Bp: 90,
                     Sg: 1.01,
                     Al: 3,
                     Su: 2,
-                    Rbc: 1, // Abnormal
+                    Rbc: 0, // Abnormal
                     Bu: 82,
                     Sc: 3.4,
                     Sod: 131,
@@ -1500,7 +1737,7 @@ export default function ComplexDiseaseRisk() {
                     min="1"
                     max="300"
                     value={ckdData.Bp}
-                    onChange={(e) => setCkdData({ ...ckdData, Bp: Number(e.target.value) })}
+                    onChange={(e) => updateCkdData({ ...ckdData, Bp: Number(e.target.value) })}
                     className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-500 focus:outline-none"
                     required
                   />
@@ -1515,7 +1752,7 @@ export default function ComplexDiseaseRisk() {
                     min="1.0"
                     max="1.1"
                     value={ckdData.Sg}
-                    onChange={(e) => setCkdData({ ...ckdData, Sg: Number(e.target.value) })}
+                    onChange={(e) => updateCkdData({ ...ckdData, Sg: Number(e.target.value) })}
                     className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-500 focus:outline-none"
                     required
                   />
@@ -1529,7 +1766,7 @@ export default function ComplexDiseaseRisk() {
                     min="0"
                     max="5"
                     value={ckdData.Al}
-                    onChange={(e) => setCkdData({ ...ckdData, Al: Number(e.target.value) })}
+                    onChange={(e) => updateCkdData({ ...ckdData, Al: Number(e.target.value) })}
                     className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-500 focus:outline-none"
                     required
                   />
@@ -1543,22 +1780,22 @@ export default function ComplexDiseaseRisk() {
                     min="0"
                     max="5"
                     value={ckdData.Su}
-                    onChange={(e) => setCkdData({ ...ckdData, Su: Number(e.target.value) })}
+                    onChange={(e) => updateCkdData({ ...ckdData, Su: Number(e.target.value) })}
                     className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-500 focus:outline-none"
                     required
                   />
                 </div>
 
-                {/* RBC (Confirmed labels: 0=Normal, 1=Abnormal) */}
+                {/* RBC (1=Normal, 0=Abnormal) */}
                 <div>
                   <label className="block text-xs font-semibold text-gray-700 mb-1">Red Blood Cells (Rbc)</label>
                   <select
                     value={ckdData.Rbc}
-                    onChange={(e) => setCkdData({ ...ckdData, Rbc: Number(e.target.value) })}
+                    onChange={(e) => updateCkdData({ ...ckdData, Rbc: Number(e.target.value) })}
                     className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-500 focus:outline-none"
                   >
-                    <option value={0}>0: Normal</option>
-                    <option value={1}>1: Abnormal</option>
+                    <option value={0}>0: Abnormal</option>
+                    <option value={1}>1: Normal</option>
                   </select>
                 </div>
 
@@ -1570,7 +1807,7 @@ export default function ComplexDiseaseRisk() {
                     min="1"
                     max="500"
                     value={ckdData.Bu}
-                    onChange={(e) => setCkdData({ ...ckdData, Bu: Number(e.target.value) })}
+                    onChange={(e) => updateCkdData({ ...ckdData, Bu: Number(e.target.value) })}
                     className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-500 focus:outline-none"
                     required
                   />
@@ -1578,14 +1815,14 @@ export default function ComplexDiseaseRisk() {
 
                 {/* Serum Creatinine (Sc) */}
                 <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">Serum Creatinine (1–30)</label>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">Serum Creatinine, mg/dL (0.1–30)</label>
                   <input
                     type="number"
                     step="0.1"
-                    min="1"
+                    min="0.1"
                     max="30"
                     value={ckdData.Sc}
-                    onChange={(e) => setCkdData({ ...ckdData, Sc: Number(e.target.value) })}
+                    onChange={(e) => updateCkdData({ ...ckdData, Sc: Number(e.target.value) })}
                     className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-500 focus:outline-none"
                     required
                   />
@@ -1599,7 +1836,7 @@ export default function ComplexDiseaseRisk() {
                     min="1"
                     max="200"
                     value={ckdData.Sod}
-                    onChange={(e) => setCkdData({ ...ckdData, Sod: Number(e.target.value) })}
+                    onChange={(e) => updateCkdData({ ...ckdData, Sod: Number(e.target.value) })}
                     className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-500 focus:outline-none"
                     required
                   />
@@ -1614,7 +1851,7 @@ export default function ComplexDiseaseRisk() {
                     min="1"
                     max="20"
                     value={ckdData.Pot}
-                    onChange={(e) => setCkdData({ ...ckdData, Pot: Number(e.target.value) })}
+                    onChange={(e) => updateCkdData({ ...ckdData, Pot: Number(e.target.value) })}
                     className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-500 focus:outline-none"
                     required
                   />
@@ -1629,7 +1866,7 @@ export default function ComplexDiseaseRisk() {
                     min="1"
                     max="30"
                     value={ckdData.Hemo}
-                    onChange={(e) => setCkdData({ ...ckdData, Hemo: Number(e.target.value) })}
+                    onChange={(e) => updateCkdData({ ...ckdData, Hemo: Number(e.target.value) })}
                     className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-500 focus:outline-none"
                     required
                   />
@@ -1643,7 +1880,7 @@ export default function ComplexDiseaseRisk() {
                     min="1"
                     max="50000"
                     value={ckdData.Wbcc}
-                    onChange={(e) => setCkdData({ ...ckdData, Wbcc: Number(e.target.value) })}
+                    onChange={(e) => updateCkdData({ ...ckdData, Wbcc: Number(e.target.value) })}
                     className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-500 focus:outline-none"
                     required
                   />
@@ -1658,7 +1895,7 @@ export default function ComplexDiseaseRisk() {
                     min="1"
                     max="15"
                     value={ckdData.Rbcc}
-                    onChange={(e) => setCkdData({ ...ckdData, Rbcc: Number(e.target.value) })}
+                    onChange={(e) => updateCkdData({ ...ckdData, Rbcc: Number(e.target.value) })}
                     className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-500 focus:outline-none"
                     required
                   />
@@ -1669,7 +1906,7 @@ export default function ComplexDiseaseRisk() {
                   <label className="block text-xs font-semibold text-gray-700 mb-1">Hypertension Status (Htn)</label>
                   <select
                     value={ckdData.Htn}
-                    onChange={(e) => setCkdData({ ...ckdData, Htn: Number(e.target.value) })}
+                    onChange={(e) => updateCkdData({ ...ckdData, Htn: Number(e.target.value) })}
                     className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-500 focus:outline-none"
                   >
                     <option value={0}>0: No (Not Hypertensive)</option>
@@ -1700,7 +1937,216 @@ export default function ComplexDiseaseRisk() {
             </form>
           </div>
 
-          <ResultPanel diseaseName="Chronic Kidney Disease" result={results.ckd} onSwitchTab={setActiveTab} />
+          <div className="flex flex-col gap-6">
+            <ResultPanel diseaseName="Chronic Kidney Disease" result={results.ckd} onSwitchTab={setActiveTab} />
+
+            {results.ckd && (ckdExplainLoading || ckdExplainError || ckdFactors !== null) && (
+              <div className="bg-white border border-gray-200 rounded-2xl p-6 shadow-sm">
+                <div className="flex items-center justify-between border-b border-gray-100 pb-3 mb-4">
+                  <span className="text-xs font-bold uppercase tracking-wider text-gray-500">Why this risk?</span>
+                </div>
+
+                {ckdExplainLoading ? (
+                  <p className="text-xs text-gray-500">Calculating factor contributions...</p>
+                ) : ckdExplainError ? (
+                  <p className="text-xs text-rose-700">{ckdExplainError}</p>
+                ) : topCkdFactors.length === 0 ? (
+                  <p className="text-xs text-gray-500">No non-zero factor impacts for these inputs.</p>
+                ) : (
+                  <ul className="space-y-2">
+                    {topCkdFactors.map((factor) => (
+                      <li
+                        key={factor.feature}
+                        className="flex items-center justify-between gap-3 rounded-lg bg-gray-50/80 border border-gray-100 px-3 py-2"
+                      >
+                        <div>
+                          <div className="text-xs font-semibold text-gray-800">
+                            {CKD_FEATURE_LABELS[factor.feature] ?? factor.feature}
+                          </div>
+                          <div className="text-[11px] text-gray-500">
+                            Patient: {factor.value} · Reference: {factor.reference_value}
+                          </div>
+                        </div>
+                        <span
+                          className={`text-xs font-bold whitespace-nowrap ${
+                            factor.impact > 0 ? 'text-rose-700' : 'text-emerald-700'
+                          }`}
+                        >
+                          {formatCkdImpact(factor.impact)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                <p className="text-[11px] text-gray-500 leading-relaxed mt-4">
+                  Shows how sensitive the model is to each input, compared with assumed reference values. It does not show cause and is not a diagnosis.
+                </p>
+              </div>
+            )}
+
+            {results.ckd && ckdWhatIf && (
+              <div className="bg-white border border-gray-200 rounded-2xl p-6 shadow-sm">
+                <div className="flex items-center justify-between border-b border-gray-100 pb-3 mb-4">
+                  <span className="text-xs font-bold uppercase tracking-wider text-gray-500">What-if comparison</span>
+                </div>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void compareCkdWhatIf();
+                  }}
+                  className="space-y-4"
+                >
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-gray-700 mb-1">Blood Pressure (1–300)</label>
+                      <input
+                        type="number"
+                        min="1"
+                        max="300"
+                        value={ckdWhatIf.values.Bp}
+                        onChange={(e) => updateCkdWhatIfValue('Bp', Number(e.target.value))}
+                        className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                        required
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-gray-700 mb-1">Serum Creatinine, mg/dL (0.1–30)</label>
+                      <input
+                        type="number"
+                        step="0.1"
+                        min="0.1"
+                        max="30"
+                        value={ckdWhatIf.values.Sc}
+                        onChange={(e) => updateCkdWhatIfValue('Sc', Number(e.target.value))}
+                        className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                        required
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-gray-700 mb-1">Blood Urea (1–500 mg/dl)</label>
+                      <input
+                        type="number"
+                        min="1"
+                        max="500"
+                        value={ckdWhatIf.values.Bu}
+                        onChange={(e) => updateCkdWhatIfValue('Bu', Number(e.target.value))}
+                        className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                        required
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-gray-700 mb-1">Albumin (0–5)</label>
+                      <input
+                        type="number"
+                        min="0"
+                        max="5"
+                        value={ckdWhatIf.values.Al}
+                        onChange={(e) => updateCkdWhatIfValue('Al', Number(e.target.value))}
+                        className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                        required
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-gray-700 mb-1">Hemoglobin (1–30 g/dl)</label>
+                      <input
+                        type="number"
+                        step="0.1"
+                        min="1"
+                        max="30"
+                        value={ckdWhatIf.values.Hemo}
+                        onChange={(e) => updateCkdWhatIfValue('Hemo', Number(e.target.value))}
+                        className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                        required
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-gray-700 mb-1">Hypertension Status (Htn)</label>
+                      <select
+                        value={ckdWhatIf.values.Htn}
+                        onChange={(e) => updateCkdWhatIfValue('Htn', Number(e.target.value))}
+                        className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                      >
+                        <option value={0}>0: No (Not Hypertensive)</option>
+                        <option value={1}>1: Yes (Hypertensive)</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="flex gap-2">
+                    <button
+                      type="submit"
+                      disabled={ckdWhatIfLoading}
+                      className="flex-1 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl text-xs transition-all shadow-sm disabled:opacity-50"
+                    >
+                      {ckdWhatIfLoading ? 'Comparing...' : 'Compare'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={resetCkdWhatIfValues}
+                      className="flex-1 py-2 bg-gray-100 hover:bg-gray-200 text-gray-800 font-semibold rounded-xl text-xs transition-all"
+                    >
+                      Reset
+                    </button>
+                  </div>
+                </form>
+
+                {ckdWhatIfError && (
+                  <div className="mt-4 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs flex items-center gap-2">
+                    <span className="material-symbols-outlined text-base">error</span>
+                    <span>{ckdWhatIfError}</span>
+                  </div>
+                )}
+
+                <div className="mt-4 rounded-xl bg-gray-50/80 border border-gray-100 p-3 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-gray-500">Original probability</span>
+                    <span className="font-semibold text-gray-800">
+                      {(results.ckd.risk_probability * 100).toFixed(2)}%
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-gray-500">New probability</span>
+                    <span className="font-semibold text-gray-800">
+                      {ckdWhatIfNewProbability === null
+                        ? '—'
+                        : `${(ckdWhatIfNewProbability * 100).toFixed(2)}%`}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-gray-500">Difference</span>
+                    <span
+                      className={`font-semibold ${
+                        ckdWhatIfNewProbability === null
+                          ? 'text-gray-800'
+                          : ckdWhatIfNewProbability - results.ckd.risk_probability > 0
+                          ? 'text-rose-700'
+                          : ckdWhatIfNewProbability - results.ckd.risk_probability < 0
+                          ? 'text-emerald-700'
+                          : 'text-gray-800'
+                      }`}
+                    >
+                      {ckdWhatIfNewProbability === null
+                        ? '—'
+                        : formatCkdImpact(
+                            ckdWhatIfNewProbability - results.ckd.risk_probability,
+                          )}
+                    </span>
+                  </div>
+                </div>
+
+                <p className="text-[11px] text-gray-500 leading-relaxed mt-4">
+                  Shows how the model responds to different inputs. It does not predict the effect of treatment or lifestyle changes.
+                </p>
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -1825,8 +2271,9 @@ export default function ComplexDiseaseRisk() {
           <p className="font-semibold text-amber-950">Clinical Screening Disclaimer</p>
           <p className="mt-0.5">
             Screening estimate from a model trained on public datasets; not validated for Indian populations; not a
-            diagnosis. Risk cutoffs are predefined statistical bands (&lt;33% Low, 33–66% Moderate, &gt;66% High), not
-            established clinical intervention thresholds.
+            diagnosis. Risk cutoffs are predefined statistical bands (&lt;33% Low, 33–66% Moderate, &gt;66% High), except
+            for stroke, which uses project screening cut-offs (&lt;5% Low, 5% to &lt;15% Moderate, 15% or more High).
+            None of these are established clinical intervention thresholds.
           </p>
         </div>
       </div>
@@ -1859,6 +2306,7 @@ function ResultPanel({
   }
 
   const probPercent = (result.risk_probability * 100).toFixed(1);
+  const isStroke = diseaseName === 'Stroke';
 
   return (
     <div className="bg-white border border-gray-200 rounded-2xl p-6 shadow-sm flex flex-col justify-between">
@@ -1886,30 +2334,67 @@ function ResultPanel({
 
         {/* Visual Progress Bar */}
         <div className="mb-4">
-          <div className="flex justify-between text-[11px] font-semibold text-gray-500 mb-1">
-            <span>0% (Low)</span>
-            <span>33%</span>
-            <span>66%</span>
-            <span>100% (High)</span>
-          </div>
-          <div className="h-2.5 w-full bg-gray-100 rounded-full overflow-hidden flex">
-            <div
-              className={`h-full transition-all duration-500 ${
-                result.risk_level === 'High'
-                  ? 'bg-rose-500'
-                  : result.risk_level === 'Moderate'
-                  ? 'bg-amber-500'
-                  : 'bg-emerald-500'
-              }`}
-              style={{ width: `${Math.min(100, Math.max(0, result.risk_probability * 100))}%` }}
-            ></div>
-          </div>
+          {isStroke ? (
+            <>
+              <div className="relative">
+                <div className="h-2.5 w-full bg-gray-100 rounded-full overflow-hidden flex">
+                  <div
+                    className={`h-full transition-all duration-500 ${
+                      result.risk_level === 'High'
+                        ? 'bg-rose-500'
+                        : result.risk_level === 'Moderate'
+                        ? 'bg-amber-500'
+                        : 'bg-emerald-500'
+                    }`}
+                    style={{ width: `${Math.min(100, Math.max(0, result.risk_probability * 100))}%` }}
+                  ></div>
+                </div>
+                <span className="pointer-events-none absolute top-0 h-2.5 w-px bg-gray-600" style={{ left: '5%' }}></span>
+                <span className="pointer-events-none absolute top-0 h-2.5 w-px bg-gray-600" style={{ left: '15%' }}></span>
+              </div>
+              <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] font-semibold text-gray-500">
+                <span>Low &lt;5%</span>
+                <span>Moderate 5% to &lt;15%</span>
+                <span>High &gt;=15%</span>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="flex justify-between text-[11px] font-semibold text-gray-500 mb-1">
+                <span>0% (Low)</span>
+                <span>33%</span>
+                <span>66%</span>
+                <span>100% (High)</span>
+              </div>
+              <div className="h-2.5 w-full bg-gray-100 rounded-full overflow-hidden flex">
+                <div
+                  className={`h-full transition-all duration-500 ${
+                    result.risk_level === 'High'
+                      ? 'bg-rose-500'
+                      : result.risk_level === 'Moderate'
+                      ? 'bg-amber-500'
+                      : 'bg-emerald-500'
+                  }`}
+                  style={{ width: `${Math.min(100, Math.max(0, result.risk_probability * 100))}%` }}
+                ></div>
+              </div>
+            </>
+          )}
         </div>
 
         {/* Band explanation note */}
         <div className="bg-blue-50/60 border border-blue-100 rounded-xl p-3 text-[11px] text-blue-900 leading-relaxed mb-4">
-          <span className="font-semibold">Note on Probability Bands:</span> Bands are fixed cutoffs (&lt;33% Low,
-          33–66% Moderate, &gt;66% High), not clinical thresholds.
+          {isStroke ? (
+            <>
+              <span className="font-semibold">Note on Probability Bands:</span> Stroke uses project screening cut-offs
+              (Low &lt;5%, Moderate 5% to &lt;15%, High &gt;=15%), not clinical thresholds.
+            </>
+          ) : (
+            <>
+              <span className="font-semibold">Note on Probability Bands:</span> Bands are fixed cutoffs (&lt;33% Low,
+              33–66% Moderate, &gt;66% High), not clinical thresholds.
+            </>
+          )}
         </div>
       </div>
 

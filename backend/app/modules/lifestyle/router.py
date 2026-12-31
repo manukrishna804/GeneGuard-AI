@@ -9,6 +9,7 @@ from app.modules.lifestyle.service import (
     predict_diabetes,
     predict_heart_disease,
 )
+from app.modules.lifestyle.explain import explain_ckd
 
 
 router = APIRouter(
@@ -77,7 +78,7 @@ class CKDInput(BaseModel):
     Rbc: int = Field(..., ge=0, le=1)
 
     Bu: float = Field(..., ge=1, le=500)
-    Sc: float = Field(..., ge=1, le=30)
+    Sc: float = Field(..., ge=0.1, le=30)
     Sod: float = Field(..., ge=1, le=200)
     Pot: float = Field(..., ge=1, le=20)
     Hemo: float = Field(..., ge=1, le=30)
@@ -90,6 +91,11 @@ class CKDInput(BaseModel):
 @router.post("/ckd")
 def ckd_prediction(data: CKDInput):
     return predict_ckd(data.model_dump())
+
+
+@router.post("/ckd/explain")
+def ckd_explanation(data: CKDInput):
+    return explain_ckd(data.model_dump())
 
 
 # ============================================================
