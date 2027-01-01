@@ -5,7 +5,7 @@ from app.modules.wes_analysis.model import WESReport
 from app.modules.wes_analysis.prs.models import PRSScore
 from app.modules.facial_phenotype.model import Phenotype
 from app.modules.lifestyle.model import Lifestyle
-from app.modules.family_pedigree.model import FamilyHistory
+from app.modules.family_pedigree.model import FamilyHistory, FamilyMember, Pedigree
 from app.modules.doctor.model import Doctor
 # Keep AIReport registered with Alembic metadata so autogenerate
 # does not propose dropping the existing ai_reports table.
