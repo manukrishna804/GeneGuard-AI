@@ -14,6 +14,7 @@ import {
 import FamilyMemberForm from '../components/pedigree/FamilyMemberForm';
 import FamilyMemberList from '../components/pedigree/FamilyMemberList';
 import PedigreeAnalysisPanel from '../components/pedigree/PedigreeAnalysisPanel';
+import PedigreeChart from '../components/pedigree/PedigreeChart';
 import PedigreeConditionForm from '../components/pedigree/PedigreeConditionForm';
 import { useAuth } from '../context/AuthContext';
 import type {
@@ -564,6 +565,8 @@ export default function FamilyPedigree() {
               </p>
             </div>
           )}
+
+          {pedigree && <PedigreeChart members={pedigree.members} />}
 
           {!pedigree ? (
             <div className="flex min-h-[220px] flex-col items-center justify-center rounded-xl border border-gray-200 bg-white p-8 text-center shadow-sm">
